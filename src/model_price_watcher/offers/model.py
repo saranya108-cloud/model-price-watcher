@@ -7,11 +7,14 @@ is normalized, case-folded, stripped or parsed.
 from __future__ import annotations
 
 import enum
+import re
 from dataclasses import dataclass
 
-from .values import Value
+from .canonical import PreTagged
+from .values import FieldClass, ProvenanceRecord, Value, not_represented
 
 IDENTITY_SCHEME = "mpw-offer-identity-v1"
+_OFFER_ID = re.compile(r"mpwo1:[0-9a-f]{64}")
 
 
 def _require_identity_text(name: str, value: object) -> None:
@@ -81,3 +84,269 @@ class ModelRef:
         return (self.seller_id == other.seller_id
                 and self.commercial_channel_id == other.commercial_channel_id
                 and self.exact_provider_catalog_id == other.exact_provider_catalog_id)
+
+
+def _require_type(name: str, value: object, kind: type) -> None:
+    if type(value) is not kind:
+        raise TypeError(f"{name} must be {kind.__name__}")
+
+
+def _require_nonblank(name: str, value: object) -> None:
+    if type(value) is not str:
+        raise TypeError(f"{name} must be str")
+    if not value.strip():
+        raise ValueError(f"{name} must be nonblank")
+
+
+def _require_tuple_of(name: str, value: object, kind: type) -> None:
+    if type(value) is not tuple or any(type(item) is not kind for item in value):
+        raise TypeError(f"{name} must be a tuple of {kind.__name__}")
+
+
+class DimensionKind(enum.Enum):
+    INPUT_TOKENS = "input_tokens"
+    OUTPUT_TOKENS = "output_tokens"
+    CACHED_INPUT_READ = "cached_input_read"
+    CACHE_WRITE = "cache_write"
+    REQUEST = "request"
+    IMAGE = "image"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class Dimension:
+    """A charge dimension; ``other`` names it only when ``kind`` is OTHER (D6)."""
+
+    kind: DimensionKind
+    other: str | None
+
+    def __post_init__(self) -> None:
+        _require_type("kind", self.kind, DimensionKind)
+        if self.kind is DimensionKind.OTHER:
+            if self.other is None:
+                raise ValueError("an OTHER dimension requires a name")
+            _require_nonblank("other", self.other)
+        elif self.other is not None:
+            raise ValueError("only an OTHER dimension carries a name")
+
+
+class CommercialRole(enum.Enum):
+    LIST = "list"
+    EFFECTIVE = "effective"
+    REFERENCE_CLAIM = "reference_claim"
+
+
+@dataclass(frozen=True)
+class BillingUnit:
+    kind: str
+    quantity: int
+
+    def __post_init__(self) -> None:
+        _require_nonblank("kind", self.kind)
+        _require_type("quantity", self.quantity, int)
+        if self.quantity < 1:
+            raise ValueError("quantity must be positive")
+
+
+@dataclass(frozen=True)
+class PriceComponent:
+    dimension: Dimension
+    commercial_role: CommercialRole
+    amount: Value
+    currency: Value
+    unit: Value
+    provenance: ProvenanceRecord
+
+    def __post_init__(self) -> None:
+        _require_type("dimension", self.dimension, Dimension)
+        _require_type("commercial_role", self.commercial_role, CommercialRole)
+        for name in ("amount", "currency", "unit"):
+            _require_type(name, getattr(self, name), Value)
+        _require_type("provenance", self.provenance, ProvenanceRecord)
+
+
+class TimeRestrictionKind(enum.Enum):
+    NO_DECLARED_RESTRICTION = "no_declared_restriction"
+    BOUNDED = "bounded"
+    RECURRING = "recurring"
+    RESTRICTION_UNRESOLVED = "restriction_unresolved"
+
+
+@dataclass(frozen=True)
+class TimeRestriction:
+    """One record for every member of the C.6 one-of; unused fields are None (D5)."""
+
+    kind: TimeRestrictionKind
+    start: Value | None
+    end: Value | None
+    raw_text: Value | None
+    pointer: str | None
+    reason: str | None
+
+    def __post_init__(self) -> None:
+        _require_type("kind", self.kind, TimeRestrictionKind)
+        bounded = self.kind is TimeRestrictionKind.BOUNDED
+        for name in ("start", "end", "raw_text"):
+            value = getattr(self, name)
+            if bounded:
+                _require_type(name, value, Value)
+            elif value is not None:
+                raise ValueError(f"a {self.kind.name} restriction carries no {name}")
+        if self.kind in (TimeRestrictionKind.RECURRING, TimeRestrictionKind.RESTRICTION_UNRESOLVED):
+            _require_nonblank("pointer", self.pointer)
+        elif self.pointer is not None:
+            raise ValueError(f"a {self.kind.name} restriction carries no pointer")
+        if self.kind is TimeRestrictionKind.RESTRICTION_UNRESOLVED:
+            _require_nonblank("reason", self.reason)
+        elif self.reason is not None:
+            raise ValueError(f"a {self.kind.name} restriction carries no reason")
+
+    @classmethod
+    def none(cls) -> TimeRestriction:
+        return cls(TimeRestrictionKind.NO_DECLARED_RESTRICTION, None, None, None, None, None)
+
+    @classmethod
+    def bounded(cls, start: Value, end: Value, raw_text: Value) -> TimeRestriction:
+        return cls(TimeRestrictionKind.BOUNDED, start, end, raw_text, None, None)
+
+    @classmethod
+    def recurring(cls, pointer: str) -> TimeRestriction:
+        return cls(TimeRestrictionKind.RECURRING, None, None, None, pointer, None)
+
+    @classmethod
+    def unresolved(cls, pointer: str, reason: str) -> TimeRestriction:
+        return cls(TimeRestrictionKind.RESTRICTION_UNRESOLVED, None, None, None, pointer, reason)
+
+
+@dataclass(frozen=True)
+class Applicability:
+    execution_mode: Value
+    service_tier: Value
+    pricing_variant: Value
+    context_band: Value
+    region: Value
+    data_retention: Value
+    time_restriction: TimeRestriction
+
+    def __post_init__(self) -> None:
+        for name in ("execution_mode", "service_tier", "pricing_variant", "context_band",
+                     "region", "data_retention"):
+            _require_type(name, getattr(self, name), Value)
+        _require_type("time_restriction", self.time_restriction, TimeRestriction)
+
+    @classmethod
+    def unrepresented(cls) -> Applicability:
+        return cls(not_represented(), not_represented(), not_represented(), not_represented(),
+                   not_represented(), not_represented(), TimeRestriction.none())
+
+
+@dataclass(frozen=True)
+class PriceGroup:
+    applicability: Applicability
+    components: tuple[PriceComponent, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("applicability", self.applicability, Applicability)
+        _require_tuple_of("components", self.components, PriceComponent)
+
+
+@dataclass(frozen=True)
+class Condition:
+    name: str
+    value: Value
+
+    def __post_init__(self) -> None:
+        _require_nonblank("name", self.name)
+        _require_type("value", self.value, Value)
+
+
+class ProgramReferenceKind(enum.Enum):
+    PROMOTION = "promotion"
+    CAMPAIGN = "campaign"
+    PRICE_PROGRAM = "price_program"
+
+
+@dataclass(frozen=True)
+class ProgramReference:
+    reference: str
+    kind: ProgramReferenceKind
+    established_meaning: bool
+    provenance: ProvenanceRecord
+
+    def __post_init__(self) -> None:
+        _require_nonblank("reference", self.reference)
+        _require_type("kind", self.kind, ProgramReferenceKind)
+        _require_type("established_meaning", self.established_meaning, bool)
+        _require_type("provenance", self.provenance, ProvenanceRecord)
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    audience: Value
+    requirements: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("audience", self.audience, Value)
+        _require_tuple_of("requirements", self.requirements, str)
+
+
+@dataclass(frozen=True)
+class UsageLimit:
+    metric: str
+    limit: Value
+    period: Value
+    provenance: ProvenanceRecord
+
+    def __post_init__(self) -> None:
+        _require_nonblank("metric", self.metric)
+        _require_type("limit", self.limit, Value)
+        _require_type("period", self.period, Value)
+        _require_type("provenance", self.provenance, ProvenanceRecord)
+
+
+@dataclass(frozen=True)
+class UninterpretedField:
+    """A retained field kept in tagged form (D8)."""
+
+    field_path: str
+    field_class: FieldClass
+    tagged_value: PreTagged
+
+    def __post_init__(self) -> None:
+        _require_nonblank("field_path", self.field_path)
+        _require_type("field_class", self.field_class, FieldClass)
+        _require_type("tagged_value", self.tagged_value, PreTagged)
+
+
+@dataclass(frozen=True)
+class OfferState:
+    """Commercial content of one offer (D9). Build it with ``identity.build_offer_state``;
+    the stored ``content_digest`` is checked against the stored content."""
+
+    offer_id: str
+    price_groups: tuple[PriceGroup, ...]
+    conditions: tuple[Condition, ...]
+    eligibility: tuple[Eligibility, ...]
+    usage_limits: tuple[UsageLimit, ...]
+    program_references: tuple[ProgramReference, ...]
+    uninterpreted: tuple[UninterpretedField, ...]
+    content_digest: str
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        if _OFFER_ID.fullmatch(self.offer_id) is None:
+            raise ValueError("offer_id must be 'mpwo1:' followed by 64 lowercase hex digits")
+        _require_tuple_of("price_groups", self.price_groups, PriceGroup)
+        _require_tuple_of("conditions", self.conditions, Condition)
+        _require_tuple_of("eligibility", self.eligibility, Eligibility)
+        _require_tuple_of("usage_limits", self.usage_limits, UsageLimit)
+        _require_tuple_of("program_references", self.program_references, ProgramReference)
+        _require_tuple_of("uninterpreted", self.uninterpreted, UninterpretedField)
+        from .identity import content_digest
+
+        expected = content_digest(
+            price_groups=self.price_groups, conditions=self.conditions, eligibility=self.eligibility,
+            usage_limits=self.usage_limits, program_references=self.program_references,
+            uninterpreted=self.uninterpreted)
+        if self.content_digest != expected:
+            raise ValueError("content_digest does not match the offer state's content")

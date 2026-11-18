@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from .canonical import Tagged, digest
-from .model import OfferKey
+from .canonical import PreTagged, Tagged, digest, encode_tagged, tag
+from .model import (
+    Condition, Eligibility, OfferKey, OfferState, PriceComponent, PriceGroup, ProgramReference,
+    UninterpretedField, UsageLimit,
+)
+from .values import FieldClass
 
 OFFER_ID_PREFIX = "mpwo1:"
 
@@ -30,3 +34,97 @@ def identity_tree(key: OfferKey) -> Tagged:
 
 def offer_id(key: OfferKey) -> str:
     return OFFER_ID_PREFIX + digest("mpw-identity-v1", identity_tree(key))
+
+
+def _tuple_of(name: str, value: object, kind: type) -> tuple:
+    if type(value) is not tuple or any(type(item) is not kind for item in value):
+        raise TypeError(f"{name} must be a tuple of {kind.__name__}")
+    return value
+
+
+def _ordered(items: tuple, primary) -> list:
+    """Sort by the D10 key, with the item's encoded text as a deterministic tiebreak."""
+    return sorted(items, key=lambda item: (primary(item[0]), encode_tagged(item[1])))
+
+
+def _component_tree(component: PriceComponent) -> Tagged:
+    return ("a", (tag(component.dimension), tag(component.commercial_role), tag(component.amount),
+                  tag(component.currency), tag(component.unit)))
+
+
+def _component_key(component: PriceComponent) -> tuple:
+    return (component.dimension.kind.name, component.dimension.other or "",
+            component.commercial_role.name)
+
+
+def _sorted_components(components: tuple) -> tuple:
+    pairs = [(c, _component_tree(c)) for c in components]
+    return tuple(c for c, _ in _ordered(pairs, _component_key))
+
+
+def _group_tree(group: PriceGroup) -> Tagged:
+    components = _sorted_components(group.components)
+    return ("a", (tag(group.applicability), ("a", tuple(_component_tree(c) for c in components))))
+
+
+def _parts(price_groups, conditions, eligibility, usage_limits, program_references, uninterpreted):
+    """Each collection as (item, tree) pairs in canonical order (D10)."""
+    groups = [(g, _group_tree(g)) for g in _tuple_of("price_groups", price_groups, PriceGroup)]
+    conds = [(c, ("a", (("s", c.name), tag(c.value))))
+             for c in _tuple_of("conditions", conditions, Condition)]
+    elig = [(e, ("a", (tag(e.audience), ("a", tuple(("s", r) for r in sorted(e.requirements))))))
+            for e in _tuple_of("eligibility", eligibility, Eligibility)]
+    limits = [(u, ("a", (("s", u.metric), tag(u.limit), tag(u.period))))
+              for u in _tuple_of("usage_limits", usage_limits, UsageLimit)]
+    refs = [(p, ("a", (("s", p.reference), tag(p.kind), ("b", p.established_meaning))))
+            for p in _tuple_of("program_references", program_references, ProgramReference)]
+    fields = [(f, ("a", (("s", f.field_path), tag(f.field_class), f.tagged_value.tree)))
+              for f in _tuple_of("uninterpreted", uninterpreted, UninterpretedField)]
+    return (
+        _ordered(groups, lambda g: encode_tagged(tag(g.applicability))),
+        _ordered(conds, lambda c: c.name),
+        _ordered(elig, lambda e: ""),
+        _ordered(limits, lambda u: ""),
+        _ordered(refs, lambda p: (p.reference, p.kind.name)),
+        _ordered(fields, lambda f: f.field_path),
+    )
+
+
+def content_tree(*, price_groups, conditions, eligibility, usage_limits, program_references,
+                 uninterpreted) -> Tagged:
+    """The AM-8 §3 commercial-content projection in the D10 layout. Provenance,
+    offer_id, evidence refs, policy identifiers and rule_id never enter it."""
+    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
+                   uninterpreted)
+    return ("a", tuple(("a", tuple(tree for _, tree in part)) for part in parts))
+
+
+def content_digest(*, price_groups, conditions, eligibility, usage_limits, program_references,
+                   uninterpreted) -> str:
+    return digest("mpw-content-v1", content_tree(
+        price_groups=price_groups, conditions=conditions, eligibility=eligibility,
+        usage_limits=usage_limits, program_references=program_references,
+        uninterpreted=uninterpreted))
+
+
+def build_offer_state(offer_id: str, *, price_groups=(), conditions=(), eligibility=(),
+                      usage_limits=(), program_references=(), uninterpreted=()) -> OfferState:
+    """The supported OfferState constructor: stores every collection in canonical order."""
+    price_groups = tuple(PriceGroup(g.applicability, _sorted_components(g.components))
+                         for g in _tuple_of("price_groups", price_groups, PriceGroup))
+    eligibility = tuple(Eligibility(e.audience, tuple(sorted(e.requirements)))
+                        for e in _tuple_of("eligibility", eligibility, Eligibility))
+    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
+                   uninterpreted)
+    ordered = [tuple(item for item, _ in part) for part in parts]
+    return OfferState(
+        offer_id, *ordered,
+        content_digest=content_digest(
+            price_groups=ordered[0], conditions=ordered[1], eligibility=ordered[2],
+            usage_limits=ordered[3], program_references=ordered[4], uninterpreted=ordered[5]))
+
+
+def uninterpreted_field(field_path: str, retained: object,
+                        field_class: FieldClass = FieldClass.TERMS_POSSIBLE) -> UninterpretedField:
+    """Tag ``retained`` now, so later changes to the caller's object never reach the field."""
+    return UninterpretedField(field_path, field_class, PreTagged(tag(retained)))

@@ -2,14 +2,23 @@
 
 import dataclasses
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from model_price_watcher.offers.canonical import encode_tagged
-from model_price_watcher.offers.identity import identity_tree, offer_id
-from model_price_watcher.offers.model import (
-    IDENTITY_SCHEME, DiscriminatorKind, ModelRef, OfferKey, ProductDiscriminator,
+from model_price_watcher.offers.identity import (
+    build_offer_state, content_digest, content_tree, identity_tree, offer_id, uninterpreted_field,
 )
-from model_price_watcher.offers.values import known, missing
+from model_price_watcher.offers.model import (
+    IDENTITY_SCHEME, Applicability, BillingUnit, CommercialRole, Condition, Dimension,
+    DimensionKind, DiscriminatorKind, Eligibility, ModelRef, OfferKey, OfferState, PriceComponent,
+    PriceGroup, ProductDiscriminator, ProgramReference, ProgramReferenceKind, TimeRestriction,
+    TimeRestrictionKind, UsageLimit,
+)
+from model_price_watcher.offers.values import (
+    EvidenceKind, EvidenceRef, FieldClass, Origin, OriginKind, PolicyRef, ProvenanceRecord,
+    known, missing,
+)
 
 NOW = datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)
 
@@ -93,6 +102,167 @@ class OfferIdentityRuleTests(unittest.TestCase):
         self.assertTrue(a.same_model(ModelRef("openrouter", "openrouter.api", "x", missing())))
         self.assertFalse(a.same_model(ModelRef("openrouter", "openrouter.api", "x:free", missing())))
         self.assertFalse(a.same_model(ModelRef("cheaper_inference", "cheaper_inference.api", "x", missing())))
+
+
+def provenance(snapshot_id=1, observed_at=NOW, policy_version=1, rule_id="r1"):
+    ref = EvidenceRef(EvidenceKind.FEED_OBSERVATION, snapshot_id, "example/model:free", "openrouter",
+                      "https://openrouter.ai/api/v1/models", "openrouter-models-v1", "$.pricing", observed_at)
+    return ProvenanceRecord((ref,), Origin(OriginKind.SOURCE_DECLARED, None),
+                            PolicyRef("mpw-offers-openrouter", policy_version), None, rule_id, ())
+
+
+def component(kind, amount, prov):
+    return PriceComponent(Dimension(kind, None), CommercialRole.LIST, known(Decimal(amount)),
+                          known("USD"), known(BillingUnit("token", 1000000)), prov)
+
+
+def zero_state(prov, *, restriction=None, request="0", order=("in", "out")):
+    comps = {"in": component(DimensionKind.INPUT_TOKENS, "0", prov),
+             "out": component(DimensionKind.OUTPUT_TOKENS, "0", prov)}
+    appl = Applicability.unrepresented()
+    if restriction is not None:
+        appl = dataclasses.replace(appl, time_restriction=restriction)
+    return build_offer_state("mpwo1:" + "0" * 64,
+        price_groups=(PriceGroup(appl, tuple(comps[k] for k in order)),),
+        uninterpreted=(uninterpreted_field("$.pricing.request", request),))
+
+
+class ContentDigestTests(unittest.TestCase):
+    A = "de672693a4993bb3a0b60959c9cb9e55ae708e8034646e52030dce0389831c60"
+
+    def test_golden(self):
+        self.assertEqual(zero_state(provenance()).content_digest, self.A)
+
+    def test_same_content_at_other_time_snapshot_policy_rule(self):          # PF-14, first half
+        later = provenance(snapshot_id=99, observed_at=NOW + timedelta(days=3), policy_version=7, rule_id="r9")
+        self.assertEqual(zero_state(later).content_digest, self.A)
+
+    def test_independent_of_offer_id_and_input_order(self):
+        self.assertEqual(zero_state(provenance(), order=("out", "in")).content_digest, self.A)
+        state = build_offer_state("mpwo1:" + "f" * 64,
+                                  price_groups=zero_state(provenance()).price_groups,
+                                  uninterpreted=zero_state(provenance()).uninterpreted)
+        self.assertEqual(state.content_digest, self.A)
+
+    def test_zero_string_vs_zero_number_in_uninterpreted_value(self):         # PF-8
+        self.assertEqual(zero_state(provenance(), request=0).content_digest,
+                         "070abf0ebf84cf43af71836e50624d7b09850c11f2548f20cef90d5b04fc924b")
+
+    def test_other_distinguished_pairs(self):                                 # PF-9 to PF-11
+        for left, right in [(False, "false"), (None, ""), ({}, [])]:
+            with self.subTest(left=left, right=right):
+                self.assertNotEqual(zero_state(provenance(), request=left).content_digest,
+                                    zero_state(provenance(), request=right).content_digest)
+
+    def test_declared_validity_boundary_changes_digest(self):                 # PF-14, second half
+        end = known(datetime(2026, 12, 1, tzinfo=timezone.utc))
+        bounded = TimeRestriction.bounded(missing(), end, missing())
+        self.assertEqual(zero_state(provenance(), restriction=bounded).content_digest,
+                         "c7460220ff1a7c1b141d038fa476c6239dec89054fe74f6387c2a8519c249e40")
+
+    def test_price_change_changes_digest(self):
+        prov = provenance()
+        changed = build_offer_state("mpwo1:" + "0" * 64, price_groups=(PriceGroup(
+            Applicability.unrepresented(),
+            (component(DimensionKind.INPUT_TOKENS, "0.10", prov), component(DimensionKind.OUTPUT_TOKENS, "0", prov))),),
+            uninterpreted=(uninterpreted_field("$.pricing.request", "0"),))
+        self.assertNotEqual(changed.content_digest, self.A)
+
+    def test_retained_value_is_detached(self):
+        retained = {"tiers": [1]}
+        field = uninterpreted_field("$.pricing.discount", retained)
+        before = build_offer_state("mpwo1:" + "0" * 64, uninterpreted=(field,)).content_digest
+        retained["tiers"].append(2)
+        self.assertEqual(build_offer_state("mpwo1:" + "0" * 64, uninterpreted=(field,)).content_digest, before)
+
+    def test_default_field_class_is_terms_possible(self):                     # AM-9
+        self.assertEqual(uninterpreted_field("$.pricing.request", "0").field_class, FieldClass.TERMS_POSSIBLE)
+
+
+class ContentStructureTests(unittest.TestCase):
+    def test_build_stores_sorted_collections(self):
+        state = zero_state(provenance(), order=("out", "in"))
+        kinds = [c.dimension.kind for c in state.price_groups[0].components]
+        self.assertEqual(kinds, [DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS])
+        conditions = (Condition("b", known("1")), Condition("a", known("2")))
+        state = build_offer_state("mpwo1:" + "0" * 64, conditions=conditions,
+                                  eligibility=(Eligibility(known("all"), ("z", "a")),))
+        self.assertEqual([c.name for c in state.conditions], ["a", "b"])
+        self.assertEqual(state.eligibility[0].requirements, ("a", "z"))
+        self.assertIsInstance(state, OfferState)
+
+    def test_every_collection_is_order_independent(self):
+        prov = provenance()
+        limits = (UsageLimit("requests", known(1), known("day"), prov),
+                  UsageLimit("tokens", known(5), known("day"), prov))
+        refs = (ProgramReference("p2", ProgramReferenceKind.PROMOTION, False, prov),
+                ProgramReference("p1", ProgramReferenceKind.CAMPAIGN, True, prov))
+        fields = (uninterpreted_field("$.b", 1), uninterpreted_field("$.a", 2))
+        forward = build_offer_state("mpwo1:" + "0" * 64, usage_limits=limits,
+                                    program_references=refs, uninterpreted=fields)
+        backward = build_offer_state("mpwo1:" + "0" * 64, usage_limits=limits[::-1],
+                                     program_references=refs[::-1], uninterpreted=fields[::-1])
+        self.assertEqual(forward, backward)
+
+    def test_content_digest_function_matches_state(self):
+        state = zero_state(provenance())
+        self.assertEqual(content_digest(price_groups=state.price_groups, conditions=(), eligibility=(),
+                                        usage_limits=(), program_references=(),
+                                        uninterpreted=state.uninterpreted), state.content_digest)
+
+    def test_condition_and_limit_contents_change_digest(self):
+        base = build_offer_state("mpwo1:" + "0" * 64, conditions=(Condition("a", known("1")),))
+        other = build_offer_state("mpwo1:" + "0" * 64, conditions=(Condition("a", known("2")),))
+        self.assertNotEqual(base.content_digest, other.content_digest)
+
+    def test_offer_state_rejects_wrong_digest(self):
+        state = zero_state(provenance())
+        with self.assertRaises(ValueError):
+            dataclasses.replace(state, content_digest="0" * 64)
+
+    def test_offer_state_rejects_bad_offer_id(self):
+        with self.assertRaises(ValueError):
+            build_offer_state("example/model")
+
+    def test_dimension_rules(self):                                           # D6
+        Dimension(DimensionKind.OTHER, "video_seconds")
+        with self.assertRaises(ValueError):
+            Dimension(DimensionKind.OTHER, None)
+        with self.assertRaises(ValueError):
+            Dimension(DimensionKind.INPUT_TOKENS, "x")
+
+    def test_billing_unit_quantity_is_exact_positive_int(self):
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                BillingUnit("token", bad)
+        for bad in (True, Decimal("1"), "1"):
+            with self.assertRaises(TypeError):
+                BillingUnit("token", bad)
+
+    def test_time_restriction_members(self):                                  # D5
+        self.assertEqual(TimeRestriction.none().kind, TimeRestrictionKind.NO_DECLARED_RESTRICTION)
+        self.assertEqual(TimeRestriction.recurring("$.window").pointer, "$.window")
+        unresolved = TimeRestriction.unresolved("$.window", "unparsed_window")
+        self.assertEqual((unresolved.kind, unresolved.reason),
+                         (TimeRestrictionKind.RESTRICTION_UNRESOLVED, "unparsed_window"))
+        with self.assertRaises(ValueError):
+            TimeRestriction(TimeRestrictionKind.NO_DECLARED_RESTRICTION, missing(), None, None, None, None)
+
+    def test_applicability_unrepresented(self):
+        appl = Applicability.unrepresented()
+        self.assertEqual(appl.time_restriction, TimeRestriction.none())
+        self.assertEqual(appl.region.state.name, "NOT_REPRESENTED")
+
+    def test_provenance_never_enters_content(self):
+        state = zero_state(provenance())
+        text = encode_tagged(content_tree(price_groups=state.price_groups, conditions=(), eligibility=(),
+                                          usage_limits=(), program_references=(),
+                                          uninterpreted=state.uninterpreted))
+        for excluded in ("openrouter", "provenance", "snapshot", "r1", state.offer_id, "2026-11-17"):
+            with self.subTest(excluded=excluded):
+                self.assertNotIn(excluded, text)
+        with self.assertRaises(TypeError):
+            build_offer_state("mpwo1:" + "0" * 64, price_groups=[])
 
 
 if __name__ == "__main__":
