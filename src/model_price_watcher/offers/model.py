@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
+from datetime import datetime
 
 from .canonical import PreTagged
 from .values import FieldClass, ProvenanceRecord, Value, not_represented
@@ -368,3 +369,53 @@ class ApplicabilityState(enum.Enum):
     EXPIRED = "expired"
     RESTRICTION_UNRESOLVED = "restriction_unresolved"
     SCHEDULE_UNEVALUATED = "schedule_unevaluated"
+
+
+class FreshnessCategory(enum.Enum):
+    LIVE_FEED = "live_feed"
+    CURATED_TIME_BOUND = "curated_time_bound"
+    FREE_TIER_LIMITS = "free_tier_limits"
+    CURATED_STABLE = "curated_stable"
+
+
+class FreshnessBasisKind(enum.Enum):
+    OBSERVED = "observed"
+    VERIFIED = "verified"
+
+
+class CapSource(enum.Enum):
+    LIMIT = "limit"
+    PUBLISHED_EXPIRY = "published_expiry"
+    PUBLISHED_CHANGE_DATE = "published_change_date"
+
+
+class FreshnessState(enum.Enum):
+    FRESH = "fresh"
+    STALE = "stale"
+    UNVERIFIABLE = "unverifiable"
+
+
+@dataclass(frozen=True)
+class FreshnessAssessment:
+    """C.8: deadline and cap_source are None exactly when the state is UNVERIFIABLE."""
+
+    category: FreshnessCategory
+    basis_kind: FreshnessBasisKind
+    basis_time: Value
+    deadline: datetime | None
+    cap_source: CapSource | None
+    state: FreshnessState
+
+    def __post_init__(self) -> None:
+        _require_type("category", self.category, FreshnessCategory)
+        _require_type("basis_kind", self.basis_kind, FreshnessBasisKind)
+        _require_type("basis_time", self.basis_time, Value)
+        _require_type("state", self.state, FreshnessState)
+        if self.state is FreshnessState.UNVERIFIABLE:
+            if self.deadline is not None or self.cap_source is not None:
+                raise ValueError("an UNVERIFIABLE assessment carries no deadline or cap_source")
+            return
+        if type(self.deadline) is not datetime or self.deadline.tzinfo is None \
+                or self.deadline.utcoffset() is None:
+            raise ValueError("deadline must be a timezone-aware datetime")
+        _require_type("cap_source", self.cap_source, CapSource)

@@ -1,10 +1,15 @@
 """Gate 1b U2: applicability and freshness primitives (F.1–F.4, AM-15; TP-1 to TP-11)."""
 
+import inspect
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from model_price_watcher.offers.model import ApplicabilityState, TimeRestriction
-from model_price_watcher.offers.temporal import evaluate_restriction, is_applicable, require_now
+from model_price_watcher.offers.model import (
+    ApplicabilityState, CapSource, FreshnessBasisKind, FreshnessCategory, FreshnessState, TimeRestriction,
+)
+from model_price_watcher.offers.temporal import (
+    assess_freshness, evaluate_restriction, is_applicable, require_now,
+)
 from model_price_watcher.offers.values import (
     known, malformed, missing, not_applicable, not_published, not_represented, null,
     unavailable, uninterpreted, unknown, unsupported,
@@ -81,6 +86,93 @@ class RequireNowTests(unittest.TestCase):
         with self.assertRaises(ValueError): require_now(START - US, not_before=START)
         self.assertEqual(require_now(START, not_before=START), START)
         with self.assertRaises(ValueError): evaluate_restriction(TimeRestriction.none(), datetime(2026, 12, 1))
+
+
+OBS = datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)
+C, K, S, F = FreshnessCategory, FreshnessBasisKind, CapSource, FreshnessState
+
+
+class FreshnessTests(unittest.TestCase):
+    def test_tp3_feed_deadline(self):
+        deadline = OBS + timedelta(hours=24)
+        fresh = assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), deadline - US)
+        self.assertEqual((fresh.state, fresh.deadline, fresh.cap_source), (F.FRESH, deadline, S.LIMIT))
+        self.assertIs(assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), deadline).state, F.STALE)
+
+    def test_tp5_feed_is_never_capped(self):
+        early = known(OBS + timedelta(hours=1))
+        a = assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), OBS + timedelta(hours=2),
+                             published_expiry=early, published_change_date=early)
+        self.assertEqual((a.state, a.deadline, a.cap_source), (F.FRESH, OBS + timedelta(hours=24), S.LIMIT))
+
+    def test_tp5_curated_caps(self):
+        expiry, change = known(OBS + timedelta(hours=6)), known(OBS + timedelta(hours=3))
+        tb = assess_freshness(C.CURATED_TIME_BOUND, K.VERIFIED, known(OBS), OBS,
+                              published_expiry=expiry, published_change_date=change)
+        self.assertEqual((tb.deadline, tb.cap_source), (OBS + timedelta(hours=6), S.PUBLISHED_EXPIRY))
+        for category in (C.CURATED_STABLE, C.FREE_TIER_LIMITS):
+            a = assess_freshness(category, K.VERIFIED, known(OBS), OBS,
+                                 published_expiry=expiry, published_change_date=change)
+            self.assertEqual((a.deadline, a.cap_source), (OBS + timedelta(hours=3), S.PUBLISHED_CHANGE_DATE))
+            plain = assess_freshness(category, K.VERIFIED, known(OBS), OBS)
+            self.assertEqual((plain.deadline, plain.cap_source), (OBS + timedelta(days=7), S.LIMIT))
+
+    def test_cap_tie_prefers_limit_then_expiry(self):
+        same = known(OBS + timedelta(days=7))
+        a = assess_freshness(C.CURATED_STABLE, K.VERIFIED, known(OBS), OBS,
+                             published_expiry=same, published_change_date=same)
+        self.assertIs(a.cap_source, S.LIMIT)
+        both = known(OBS + timedelta(days=1))
+        b = assess_freshness(C.CURATED_STABLE, K.VERIFIED, known(OBS), OBS,
+                             published_expiry=both, published_change_date=both)
+        self.assertIs(b.cap_source, S.PUBLISHED_EXPIRY)
+
+    def test_tp6_deadline_does_not_move_with_now(self):
+        first = assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), OBS + timedelta(hours=1))
+        later = assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), OBS + timedelta(hours=30))
+        self.assertEqual(first.deadline, later.deadline)
+        self.assertEqual((first.state, later.state), (F.FRESH, F.STALE))
+
+    def test_unverifiable_basis(self):
+        for basis in (missing(), null(), unknown("no_observation_time"), malformed("x")):
+            a = assess_freshness(C.LIVE_FEED, K.OBSERVED, basis, OBS)
+            self.assertEqual((a.state, a.deadline, a.cap_source), (F.UNVERIFIABLE, None, None))
+
+    def test_unreadable_cap_is_unverifiable_only_where_used(self):
+        bad = malformed("someday")
+        self.assertIs(assess_freshness(C.CURATED_TIME_BOUND, K.VERIFIED, known(OBS), OBS,
+                                       published_expiry=bad).state, F.UNVERIFIABLE)
+        self.assertIs(assess_freshness(C.CURATED_TIME_BOUND, K.VERIFIED, known(OBS), OBS,
+                                       published_change_date=bad).state, F.FRESH)
+        self.assertIs(assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), OBS,
+                                       published_expiry=bad).state, F.FRESH)
+        self.assertIs(assess_freshness(C.CURATED_STABLE, K.VERIFIED, known(OBS), OBS,
+                                       published_expiry=missing()).state, F.FRESH)
+
+    def test_cap_before_basis_is_stale_not_error(self):
+        a = assess_freshness(C.CURATED_STABLE, K.VERIFIED, known(OBS), OBS,
+                             published_expiry=known(OBS - timedelta(days=1)))
+        self.assertEqual((a.state, a.cap_source), (F.STALE, S.PUBLISHED_EXPIRY))
+
+    def test_overflowing_basis_is_unverifiable(self):
+        late = known(datetime(9999, 12, 31, 12, 0, tzinfo=timezone.utc))
+        self.assertIs(assess_freshness(C.LIVE_FEED, K.OBSERVED, late, OBS).state, F.UNVERIFIABLE)
+
+    def test_basis_kind_rules(self):
+        for category, kind in [(C.LIVE_FEED, K.VERIFIED), (C.CURATED_TIME_BOUND, K.OBSERVED),
+                               (C.CURATED_STABLE, K.OBSERVED)]:
+            with self.assertRaises(ValueError):
+                assess_freshness(category, kind, known(OBS), OBS)
+        for kind in K:
+            assess_freshness(C.FREE_TIER_LIMITS, kind, known(OBS), OBS)
+
+    def test_naive_now_rejected(self):
+        with self.assertRaises(ValueError):
+            assess_freshness(C.LIVE_FEED, K.OBSERVED, known(OBS), datetime(2026, 11, 17))
+
+    def test_freshness_ignores_applicability_inputs(self):          # F.1 independence
+        self.assertEqual([p.name for p in inspect.signature(assess_freshness).parameters.values()],
+                         ["category", "basis_kind", "basis_time", "now", "published_expiry", "published_change_date"])
 
 
 if __name__ == "__main__":

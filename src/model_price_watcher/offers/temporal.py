@@ -8,9 +8,13 @@ period. Recurring schedules are never evaluated.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Mapping
 
-from .model import ApplicabilityState, TimeRestriction, TimeRestrictionKind
+from .model import (
+    ApplicabilityState, CapSource, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory,
+    FreshnessState, TimeRestriction, TimeRestrictionKind,
+)
 from .values import Value, ValueState
 
 
@@ -73,3 +77,80 @@ def is_applicable(state: ApplicabilityState) -> bool:
     if type(state) is not ApplicabilityState:
         raise TypeError("state must be an ApplicabilityState")
     return state in (ApplicabilityState.APPLICABLE, ApplicabilityState.NO_DECLARED_RESTRICTION)
+
+
+# E6: evidence-age limits per category (§F.3).
+FRESHNESS_LIMITS: Mapping[FreshnessCategory, timedelta] = {
+    FreshnessCategory.LIVE_FEED: timedelta(hours=24),
+    FreshnessCategory.CURATED_TIME_BOUND: timedelta(hours=24),
+    FreshnessCategory.FREE_TIER_LIMITS: timedelta(days=7),
+    FreshnessCategory.CURATED_STABLE: timedelta(days=7),
+}
+
+# E6: which published caps each category uses. LIVE_FEED is never capped (AM-15 §1).
+_CAPS_USED: Mapping[FreshnessCategory, frozenset[CapSource]] = {
+    FreshnessCategory.LIVE_FEED: frozenset(),
+    FreshnessCategory.CURATED_TIME_BOUND: frozenset({CapSource.PUBLISHED_EXPIRY}),
+    FreshnessCategory.FREE_TIER_LIMITS: frozenset({CapSource.PUBLISHED_EXPIRY, CapSource.PUBLISHED_CHANGE_DATE}),
+    FreshnessCategory.CURATED_STABLE: frozenset({CapSource.PUBLISHED_EXPIRY, CapSource.PUBLISHED_CHANGE_DATE}),
+}
+
+# E9: accepted basis kinds per category.
+_BASIS_KINDS: Mapping[FreshnessCategory, frozenset[FreshnessBasisKind]] = {
+    FreshnessCategory.LIVE_FEED: frozenset({FreshnessBasisKind.OBSERVED}),
+    FreshnessCategory.CURATED_TIME_BOUND: frozenset({FreshnessBasisKind.VERIFIED}),
+    FreshnessCategory.FREE_TIER_LIMITS: frozenset({FreshnessBasisKind.OBSERVED, FreshnessBasisKind.VERIFIED}),
+    FreshnessCategory.CURATED_STABLE: frozenset({FreshnessBasisKind.VERIFIED}),
+}
+
+
+def _known_instant(name: str, value: Value) -> datetime:
+    if type(value.value) is not datetime:
+        raise TypeError(f"a KNOWN {name} must be a datetime")
+    return value.value
+
+
+def assess_freshness(category: FreshnessCategory, basis_kind: FreshnessBasisKind, basis_time: Value,
+                     now: datetime, *, published_expiry: Value | None = None,
+                     published_change_date: Value | None = None) -> FreshnessAssessment:
+    """Assess evidence freshness at ``now`` (§F.3, C.8, AM-15 §1). Reads no applicability input."""
+    require_now(now)
+    if type(category) is not FreshnessCategory:
+        raise TypeError("category must be a FreshnessCategory")
+    if type(basis_kind) is not FreshnessBasisKind:
+        raise TypeError("basis_kind must be a FreshnessBasisKind")
+    if type(basis_time) is not Value:
+        raise TypeError("basis_time must be a Value")
+    for name, cap in (("published_expiry", published_expiry), ("published_change_date", published_change_date)):
+        if cap is not None and type(cap) is not Value:
+            raise TypeError(f"{name} must be a Value or None")
+    if basis_kind not in _BASIS_KINDS[category]:
+        raise ValueError(f"{category.name} freshness requires a basis of "
+                         + " or ".join(sorted(kind.name for kind in _BASIS_KINDS[category])))
+
+    def unverifiable() -> FreshnessAssessment:
+        return FreshnessAssessment(category, basis_kind, basis_time, None, None, FreshnessState.UNVERIFIABLE)
+
+    if basis_time.state is not ValueState.KNOWN:
+        return unverifiable()
+    try:
+        limit_deadline = _known_instant("basis_time", basis_time) + FRESHNESS_LIMITS[category]
+    except OverflowError:
+        return unverifiable()
+
+    # E8: candidates in tie-break order; a later candidate wins only when strictly earlier.
+    candidates: list[tuple[CapSource, datetime]] = [(CapSource.LIMIT, limit_deadline)]
+    used = _CAPS_USED[category]
+    for source, cap in ((CapSource.PUBLISHED_EXPIRY, published_expiry),
+                        (CapSource.PUBLISHED_CHANGE_DATE, published_change_date)):
+        if source not in used or cap is None or cap.state is ValueState.MISSING:
+            continue
+        if cap.state is not ValueState.KNOWN:
+            return unverifiable()                                   # E7
+        candidates.append((source, _known_instant(source.value, cap)))
+    cap_source, deadline = candidates[0]
+    for source, instant in candidates[1:]:
+        if instant < deadline:
+            cap_source, deadline = source, instant
+    state = FreshnessState.FRESH if now < deadline else FreshnessState.STALE
+    return FreshnessAssessment(category, basis_kind, basis_time, deadline, cap_source, state)
