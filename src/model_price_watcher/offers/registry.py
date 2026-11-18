@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
+from decimal import Decimal
 
-from .model import DiscriminatorKind
+from .model import DiscriminatorKind, SnapshotInconsistencyReason, UnsupportedSourceReason
 from .values import PolicyRef
 
 
@@ -237,3 +238,124 @@ def declaration_for(manifest: Manifest, ref: PolicyRef) -> PolicyDeclaration:
         if policy.ref == ref:
             return policy
     raise RegistryError(f"no policy declaration for {ref!r}")
+
+
+# ---------------------------------------------------------------------------
+# Source recognition (AM-14 §1) and variable validation (AM-14 §2).
+
+class RecognitionOutcome(enum.Enum):
+    RECOGNIZED = "recognized"
+    UNSUPPORTED_SOURCE = "unsupported_source"
+    SNAPSHOT_INCONSISTENT = "snapshot_inconsistent"
+
+
+@dataclass(frozen=True)
+class SourceRecognition:
+    outcome: RecognitionOutcome
+    binding: SourceBinding | None
+    unsupported_reason: UnsupportedSourceReason | None
+    inconsistency_reason: SnapshotInconsistencyReason | None
+
+    def __post_init__(self) -> None:
+        if type(self.outcome) is not RecognitionOutcome:
+            raise TypeError("outcome must be a RecognitionOutcome")
+        if self.binding is not None and type(self.binding) is not SourceBinding:
+            raise TypeError("binding must be a SourceBinding or None")
+        if self.unsupported_reason is not None and type(self.unsupported_reason) is not UnsupportedSourceReason:
+            raise TypeError("unsupported_reason must be an UnsupportedSourceReason or None")
+        if (self.inconsistency_reason is not None
+                and type(self.inconsistency_reason) is not SnapshotInconsistencyReason):
+            raise TypeError("inconsistency_reason must be a SnapshotInconsistencyReason or None")
+        has_binding = self.binding is not None
+        has_unsupported = self.unsupported_reason is not None
+        has_inconsistency = self.inconsistency_reason is not None
+        expected = {
+            RecognitionOutcome.RECOGNIZED: (True, False, False),
+            RecognitionOutcome.UNSUPPORTED_SOURCE: (False, True, False),
+            RecognitionOutcome.SNAPSHOT_INCONSISTENT: (True, False, True),
+        }[self.outcome]
+        if (has_binding, has_unsupported, has_inconsistency) != expected:
+            raise ValueError(f"inconsistent {self.outcome.name} recognition")
+
+
+def _keys_match(binding: SourceBinding, metadata: dict) -> bool:
+    if not all(type(key) is str for key in metadata):
+        return False
+    return frozenset(metadata) == binding._key_set()
+
+
+def _fixed_values_match(binding: SourceBinding, metadata: dict) -> bool:
+    for key, expected in binding.fixed_metadata:
+        value = metadata[key]
+        if type(value) is not str or value != expected:
+            return False
+    return True
+
+
+def _check_row_count(value: object, row_count: int) -> SnapshotInconsistencyReason | None:
+    """G7: integrality and equality from the digits alone, independent of any Decimal context."""
+    if type(value) is int:
+        if value < 0:
+            return SnapshotInconsistencyReason.TOTAL_COUNT_INVALID
+        return None if value == row_count else SnapshotInconsistencyReason.TOTAL_COUNT_MISMATCH
+    if type(value) is not Decimal:
+        return SnapshotInconsistencyReason.TOTAL_COUNT_INVALID
+    sign, digits, exponent = value.as_tuple()
+    if type(exponent) is not int:                                   # NaN, sNaN, Infinity
+        return SnapshotInconsistencyReason.TOTAL_COUNT_INVALID
+    if exponent < 0:                                                # slices clamp when -exponent > len(digits)
+        if any(digits[exponent:]):
+            return SnapshotInconsistencyReason.TOTAL_COUNT_INVALID   # fractional
+        digits, exponent = digits[:exponent], 0
+    leading = 0
+    while leading < len(digits) and digits[leading] == 0:
+        leading += 1
+    digits = digits[leading:]
+    if not digits:                                                  # zero, including -0
+        return None if row_count == 0 else SnapshotInconsistencyReason.TOTAL_COUNT_MISMATCH
+    if sign:
+        return SnapshotInconsistencyReason.TOTAL_COUNT_INVALID
+    if len(digits) + exponent != len(str(row_count)):
+        return SnapshotInconsistencyReason.TOTAL_COUNT_MISMATCH
+    count = int("".join(str(digit) for digit in digits)) * 10 ** exponent
+    return None if count == row_count else SnapshotInconsistencyReason.TOTAL_COUNT_MISMATCH
+
+
+def recognize_source(manifest: Manifest, *, provider: str, location: str, metadata: dict,
+                     row_count: int) -> SourceRecognition:
+    """Recognize a snapshot's source in the AM-14 §1 order, then validate its variable metadata."""
+    if type(manifest) is not Manifest:
+        raise TypeError("manifest must be a Manifest")
+    validate_manifest(manifest)
+    if type(provider) is not str:
+        raise TypeError("provider must be str")
+    if type(location) is not str:
+        raise TypeError("location must be str")
+    if type(metadata) is not dict:
+        raise TypeError("metadata must be a dict")
+    if type(row_count) is not int:
+        raise TypeError("row_count must be int")
+    if row_count < 0:
+        raise ValueError("row_count must be >= 0")
+
+    steps = (
+        (lambda b: b.provider == provider, UnsupportedSourceReason.UNKNOWN_PROVIDER),
+        (lambda b: b.location == location, UnsupportedSourceReason.LOCATION_MISMATCH),
+        (lambda b: _keys_match(b, metadata), UnsupportedSourceReason.KEY_SET_MISMATCH),
+        (lambda b: _fixed_values_match(b, metadata), UnsupportedSourceReason.CONTRACT_VALUE_MISMATCH),
+    )
+    candidates = manifest.bindings
+    for keep, reason in steps:
+        candidates = tuple(b for b in candidates if keep(b))
+        if not candidates:
+            return SourceRecognition(RecognitionOutcome.UNSUPPORTED_SOURCE, None, reason, None)
+    if len(candidates) != 1:
+        raise RegistryError("more than one binding recognized the source")
+    (binding,) = candidates
+
+    for field in binding.variable_fields:
+        if field.rule is VariableRule.ROW_COUNT:
+            problem = _check_row_count(metadata[field.key], row_count)
+            if problem is not None:
+                return SourceRecognition(RecognitionOutcome.SNAPSHOT_INCONSISTENT, binding, None, problem)
+    return SourceRecognition(RecognitionOutcome.RECOGNIZED, binding, None, None)

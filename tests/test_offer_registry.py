@@ -7,10 +7,13 @@ from decimal import Decimal, localcontext
 from model_price_watcher import acquisition, contracts
 from model_price_watcher import legacy_cheaper_inference as legacy
 from model_price_watcher.offers.canonical import encode_tagged
-from model_price_watcher.offers.model import DiscriminatorKind, ProductDiscriminator
+from model_price_watcher.offers.model import (
+    DiscriminatorKind, ProductDiscriminator, SnapshotInconsistencyReason, UnsupportedSourceReason,
+)
 from model_price_watcher.offers.registry import (
-    ClassificationRule, DiscriminatorEmission, Manifest, PolicyDeclaration, PolicyPosture, RegistryError,
-    SourceBinding, VariableField, VariableRule, declaration_for, validate_manifest,
+    ClassificationRule, DiscriminatorEmission, Manifest, PolicyDeclaration, PolicyPosture, RecognitionOutcome,
+    RegistryError, SourceBinding, SourceRecognition, VariableField, VariableRule, declaration_for,
+    recognize_source, validate_manifest,
 )
 from model_price_watcher.offers.values import PolicyRef
 
@@ -107,6 +110,121 @@ class DeclarationTests(unittest.TestCase):
         object.__setattr__(broken, "bindings", (F_BINDING, F_BINDING))
         with self.assertRaises(RegistryError): validate_manifest(broken)
         with self.assertRaises(RegistryError): validate_manifest("manifest")
+
+
+O, U, S = RecognitionOutcome, UnsupportedSourceReason, SnapshotInconsistencyReason
+META = {"contract": "fictional-v1", "total_count": 2}
+
+
+def rec(manifest=FICTIONAL, provider="fictional", location=URL, metadata=META, rows=2):
+    return recognize_source(manifest, provider=provider, location=location, metadata=metadata, row_count=rows)
+
+
+def facts(result):
+    return (result.outcome, result.binding, result.unsupported_reason, result.inconsistency_reason)
+
+
+class Sneaky(str):
+    def __eq__(self, other): return True
+    __hash__ = str.__hash__
+
+
+class RecognitionTests(unittest.TestCase):
+    def test_recognized(self):
+        self.assertEqual(facts(rec()), (O.RECOGNIZED, F_BINDING, None, None))
+
+    def test_recognition_order(self):                                          # AM-14 §1
+        wrong = {"contract": "other", "extra": 1}
+        for kwargs, reason in [
+                (dict(provider="nobody", location="x", metadata=wrong), U.UNKNOWN_PROVIDER),
+                (dict(provider="Fictional"), U.UNKNOWN_PROVIDER),
+                (dict(location="x", metadata=wrong), U.LOCATION_MISMATCH),
+                (dict(location=URL + "/"), U.LOCATION_MISMATCH),                 # IS-7 different URL
+                (dict(metadata=dict(META, contract="other", extra=1)), U.KEY_SET_MISMATCH),   # IS-7 extra key
+                (dict(metadata={"contract": "fictional-v1"}), U.KEY_SET_MISMATCH),
+                (dict(metadata={}), U.KEY_SET_MISMATCH),
+                (dict(metadata={"contract": "fictional-v1", Sneaky("total_count"): 2}), U.KEY_SET_MISMATCH),
+                (dict(metadata={"contract": "other", "total_count": True}), U.CONTRACT_VALUE_MISMATCH)]:
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(facts(rec(**kwargs)), (O.UNSUPPORTED_SOURCE, None, reason, None))
+
+    def test_fixed_values_must_be_exact_str(self):
+        for value in (Sneaky("fictional-v1"), Sneaky("x"), None, 1, Decimal("1"), True, {}, [], {"a": [1]}):
+            with self.subTest(value=repr(value)):
+                result = rec(metadata={"contract": value, "total_count": 2})
+                self.assertIs(result.unsupported_reason, U.CONTRACT_VALUE_MISMATCH)
+
+    def test_unsupported_source_never_reads_the_count(self):                   # IS-9, registry share
+        self.assertIs(rec(provider="nobody", metadata={"total_count": 0}, rows=0).outcome, O.UNSUPPORTED_SOURCE)
+
+    def test_is3_total_count_invalid(self):
+        for value in (True, False, "2", Decimal("1.5"), 1.5, 2.0, -1, Decimal("-1"), None, [2],
+                      Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity")):
+            for rows in (1, 2):
+                with self.subTest(value=repr(value), rows=rows):
+                    self.assertEqual(facts(rec(metadata=dict(META, total_count=value), rows=rows)),
+                                     (O.SNAPSHOT_INCONSISTENT, F_BINDING, None, S.TOTAL_COUNT_INVALID))
+
+    def test_is3_total_count_mismatch(self):
+        for value in (3, Decimal("3"), 0, Decimal("0"), Decimal("1E+999999")):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(facts(rec(metadata=dict(META, total_count=value))),
+                                 (O.SNAPSHOT_INCONSISTENT, F_BINDING, None, S.TOTAL_COUNT_MISMATCH))
+
+    def test_count_forms_that_match(self):
+        for value in (2, Decimal("2"), Decimal("2.0"), Decimal("0.2E+1"), Decimal("2.000")):
+            self.assertIs(rec(metadata=dict(META, total_count=value)).outcome, O.RECOGNIZED)
+
+    def test_empty_snapshots(self):
+        self.assertIs(rec(metadata=dict(META, total_count=0), rows=0).outcome, O.RECOGNIZED)             # IS-10
+        self.assertIs(rec(metadata=dict(META, total_count=Decimal("0")), rows=0).outcome, O.RECOGNIZED)
+        self.assertIs(rec(metadata=dict(META, total_count=3), rows=0).inconsistency_reason,               # IS-11
+                      S.TOTAL_COUNT_MISMATCH)
+
+    def test_ambient_decimal_context_is_irrelevant(self):
+        with localcontext() as context:
+            context.prec = 1
+            self.assertIs(rec(metadata=dict(META, total_count=Decimal("12345")), rows=12345).outcome, O.RECOGNIZED)
+            self.assertIs(rec(metadata=dict(META, total_count=Decimal("12345.5")), rows=12345).inconsistency_reason,
+                          S.TOTAL_COUNT_INVALID)
+            self.assertIs(rec(metadata=dict(META, total_count=Decimal("12346")), rows=12345).inconsistency_reason,
+                          S.TOTAL_COUNT_MISMATCH)
+
+    def test_two_bindings_split_by_fixed_value(self):                          # the CI v1 / v2 shape
+        second = binding(binding_id="fictional.api.v2", fixed_metadata=(("contract", "fictional-v2"),))
+        both = Manifest((F_BINDING, second), (PLAIN,), ())
+        self.assertIs(rec(both).binding, F_BINDING)
+        self.assertIs(rec(both, metadata=dict(META, contract="fictional-v2")).binding, second)
+        self.assertIs(rec(both, metadata=dict(META, contract="fictional-v3")).unsupported_reason,
+                      U.CONTRACT_VALUE_MISMATCH)
+
+    def test_caller_errors_and_untouched_input(self):
+        for kwargs, error in [(dict(provider=Sneaky("fictional")), TypeError), (dict(location=None), TypeError),
+                              (dict(metadata=(("contract", "fictional-v1"),)), TypeError),
+                              (dict(rows=True), TypeError), (dict(rows=Decimal("2")), TypeError),
+                              (dict(rows=-1), ValueError), (dict(manifest=(F_BINDING,)), TypeError)]:
+            with self.subTest(kwargs=kwargs), self.assertRaises(error): rec(**kwargs)
+        metadata = {"contract": "fictional-v1", "total_count": Decimal("2")}
+        rec(metadata=metadata)
+        self.assertEqual(metadata, {"contract": "fictional-v1", "total_count": Decimal("2")})
+
+    def test_manifest_is_revalidated_on_call(self):
+        broken = Manifest((F_BINDING,), (F_POLICY,), ())
+        object.__setattr__(broken, "policies", ())
+        with self.assertRaises(RegistryError): rec(broken)
+
+    def test_recognition_record_is_consistent(self):
+        for args in [(O.RECOGNIZED, None, None, None), (O.RECOGNIZED, F_BINDING, U.UNKNOWN_PROVIDER, None),
+                     (O.UNSUPPORTED_SOURCE, F_BINDING, U.UNKNOWN_PROVIDER, None),
+                     (O.UNSUPPORTED_SOURCE, None, None, None),
+                     (O.SNAPSHOT_INCONSISTENT, None, None, S.TOTAL_COUNT_INVALID),
+                     (O.SNAPSHOT_INCONSISTENT, F_BINDING, None, None)]:
+            with self.assertRaises(ValueError): SourceRecognition(*args)
+
+    def test_reason_order(self):
+        self.assertEqual([r.name for r in U],
+                         ["UNKNOWN_PROVIDER", "LOCATION_MISMATCH", "KEY_SET_MISMATCH", "CONTRACT_VALUE_MISMATCH"])
+        self.assertEqual([r.name for r in S], ["TOTAL_COUNT_INVALID", "TOTAL_COUNT_MISMATCH"])
 
 
 if __name__ == "__main__":

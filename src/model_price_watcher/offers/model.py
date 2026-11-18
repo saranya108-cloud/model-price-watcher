@@ -475,3 +475,19 @@ class CurrentStatus:
         _require_type("primary_reason", self.primary_reason, NotCurrentReason)
         if self.primary_reason is not self.all_reasons[0]:
             raise ValueError("primary_reason must be the first of all_reasons")
+
+
+class UnsupportedSourceReason(enum.Enum):
+    """AM-14 §1: why no binding recognized a snapshot; declaration order is the check order."""
+
+    UNKNOWN_PROVIDER = "unknown_provider"
+    LOCATION_MISMATCH = "location_mismatch"
+    KEY_SET_MISMATCH = "key_set_mismatch"
+    CONTRACT_VALUE_MISMATCH = "contract_value_mismatch"
+
+
+class SnapshotInconsistencyReason(enum.Enum):
+    """AM-14 §2: why a recognized snapshot's variable metadata is inconsistent."""
+
+    TOTAL_COUNT_INVALID = "total_count_invalid"
+    TOTAL_COUNT_MISMATCH = "total_count_mismatch"
