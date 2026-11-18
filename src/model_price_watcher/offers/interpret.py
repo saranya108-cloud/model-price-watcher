@@ -16,7 +16,7 @@ from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
 
-from .canonical import Tagged, canonical_number, canonical_timestamp, encode_tagged, tag
+from .canonical import Tagged, canonical_number, canonical_timestamp, encode_tagged
 
 _INPUT_PREFIX = "mpw-input-v1"
 _QUOTE_BASIS_FIELDS = ("stream_id", "price_kind", "currency", "unit", "billing_dimension", "tier",
@@ -102,9 +102,35 @@ def _money(value: object) -> Tagged:
     return ("d", canonical_number(value))
 
 
+def _json_tag(value: object) -> Tagged:
+    """The tagged form of a JSON-shaped value; any other type at any depth raises TypeError.
+
+    Same output as ``canonical.tag`` for these types, but tuples, PreTagged trees,
+    datetimes, enum members and dataclasses are rejected, so two inputs that differ
+    can never share a fingerprint.
+    """
+    kind = type(value)
+    if value is None:
+        return ("n",)
+    if kind is bool:
+        return ("b", value)
+    if kind is str:
+        return ("s", value)
+    if kind is int or kind is Decimal:
+        return ("d", canonical_number(value))
+    if kind is list:
+        return ("a", tuple(_json_tag(item) for item in value))
+    if kind is dict:
+        for key in value:
+            if type(key) is not str:
+                raise TypeError("evidence object keys must be str")
+        return ("o", tuple((key, _json_tag(value[key])) for key in sorted(value)))
+    raise TypeError(f"evidence must be JSON-shaped, not {kind.__name__}")
+
+
 def _evidence(name: str, value: object) -> Tagged:
     _require_type(name, value, dict)
-    return tag(value)           # raises TypeError for float and any other unsupported value
+    return _json_tag(value)
 
 
 def _quote(quote: object) -> Tagged:

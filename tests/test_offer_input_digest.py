@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import enum
 import os
 import tempfile
 import unittest
@@ -15,7 +16,7 @@ from model_price_watcher import legacy_cheaper_inference as legacy
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
 from model_price_watcher.offers import interpret
-from model_price_watcher.offers.canonical import digest, encode_tagged
+from model_price_watcher.offers.canonical import PreTagged, digest, encode_tagged
 from model_price_watcher.offers.interpret import canonical_frames, input_digest, input_tree
 from model_price_watcher.providers import openrouter
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
@@ -237,6 +238,22 @@ class InputDigestRejectionTests(unittest.TestCase):
                     function(frames)
         with self.assertRaises(TypeError):
             input_digest({"fictional": (frame(1, T0, src=SourceMetadata(URL, {"total_count": 0.0})),)})
+
+    def test_evidence_must_be_json_shaped(self):
+        class Color(enum.Enum):
+            RED = 1
+        for bad in ((1, 2), (), PreTagged(("s", "0")), PreTagged(("d", "0")), T0, Color.RED, BASIS):
+            for wrapped in (bad, [bad], {"k": bad}, {"k": [{"j": [bad]}]}):
+                for field in ("source_record", "conditions"):
+                    frames = {"fictional": (frame(1, T0, dataclasses.replace(obs(1, "m", T0), **{field: {"v": wrapped}})),)}
+                    for function in (input_digest, input_tree):
+                        with self.subTest(bad=repr(bad)[:40], field=field, function=function.__name__):
+                            with self.assertRaises(TypeError):
+                                function(frames)
+                with self.subTest(bad=repr(bad)[:40], field="metadata"), self.assertRaises(TypeError):
+                    input_digest({"fictional": (frame(1, T0, src=SourceMetadata(URL, {"v": wrapped})),)})
+        for good in ([1, 2], "0", Decimal("0"), 0, True, None, {}, [], {"k": [None, {"j": "x"}]}):
+            input_digest(with_record({"v": good}))
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
