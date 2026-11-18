@@ -6,7 +6,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "model_price_watcher"
 OFFERS = PACKAGE / "offers"
-U1_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py"}
+OFFERS_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py", "temporal.py"}
 ALLOWED_STDLIB = {"dataclasses", "enum", "decimal", "datetime", "hashlib", "json", "typing", "__future__"}
 
 
@@ -26,8 +26,8 @@ def _imported_modules(tree):
 
 
 class OffersU1BoundaryTests(unittest.TestCase):
-    def test_only_u1_modules_exist(self):
-        self.assertEqual({p.name for p in OFFERS.glob("*.py")}, U1_MODULES)
+    def test_only_planned_modules_exist(self):
+        self.assertEqual({p.name for p in OFFERS.glob("*.py")}, OFFERS_MODULES)
         self.assertEqual([p for p in OFFERS.iterdir() if p.is_dir() and p.name != "__pycache__"], [])
 
     def test_imports_are_stdlib_or_offers_only(self):
@@ -70,6 +70,11 @@ class OffersU1BoundaryTests(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom):
                         self.assertNotIn("offers", (node.module or "").split("."))
                         self.assertNotIn("offers", [alias.name for alias in node.names])
+
+    def test_temporal_reads_no_clock(self):
+        tree = ast.parse((OFFERS / "temporal.py").read_text(encoding="utf-8"))
+        names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        self.assertFalse(names & {"now", "utcnow", "today"})
 
     def test_package_init_has_no_reexports(self):
         body = ast.parse((OFFERS / "__init__.py").read_text(encoding="utf-8")).body
