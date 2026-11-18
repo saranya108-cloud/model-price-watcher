@@ -118,6 +118,7 @@ class SourceTests(unittest.TestCase):
             (root / 'tools/verify_cheaper_inference_live.py').write_bytes(RUNNER.read_bytes())
             for source in (RUNNER.parents[1] / 'src/model_price_watcher').rglob('*.py'):
                 target = root / 'src/model_price_watcher' / source.relative_to(RUNNER.parents[1] / 'src/model_price_watcher')
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.read_bytes())
             env = dict(os.environ, PYTHONPATH=str(root / 'src'))
             env.pop('PYTHONDONTWRITEBYTECODE', None)
