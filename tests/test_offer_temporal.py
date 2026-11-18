@@ -3,7 +3,9 @@
 import inspect
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 
+from model_price_watcher.offers import temporal
 from model_price_watcher.offers.model import (
     ApplicabilityState, CapSource, CurrentStatus, FreshnessBasisKind, FreshnessCategory, FreshnessState,
     NotCurrentReason, Presence, TimeRestriction,
@@ -233,6 +235,14 @@ class StatusTests(unittest.TestCase):
         with self.assertRaises(ValueError): CurrentStatus(False, None, ())
         with self.assertRaises(ValueError): CurrentStatus(False, R.EXPIRED, (R.STALE, R.EXPIRED))
         with self.assertRaises(ValueError): CurrentStatus(False, R.STALE, (R.STALE, R.STALE))
+
+
+class ReadOnlyTableTests(unittest.TestCase):
+    def test_tables_are_read_only(self):
+        for table in (temporal.FRESHNESS_LIMITS, temporal._CAPS_USED, temporal._BASIS_KINDS):
+            self.assertIs(type(table), MappingProxyType)
+            with self.assertRaises(TypeError): table[FreshnessCategory.LIVE_FEED] = None
+        self.assertEqual(temporal.FRESHNESS_LIMITS[FreshnessCategory.LIVE_FEED], timedelta(hours=24))
 
 
 if __name__ == "__main__":

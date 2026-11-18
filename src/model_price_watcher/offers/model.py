@@ -1,7 +1,7 @@
-"""Offer domain records for Gate 1b U1 (Revision 2 §C.3–C.6, AM-7 §1).
+"""Offer domain records for Gate 1b (Revision 2 §C.3–C.15, as amended).
 
-Only the types U1 needs live here (D11). Identity strings are exact: nothing
-is normalized, case-folded, stripped or parsed.
+Identity strings are exact: nothing is normalized, case-folded, stripped or
+parsed.
 """
 
 from __future__ import annotations

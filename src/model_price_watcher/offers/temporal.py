@@ -9,6 +9,7 @@ period. Recurring schedules are never evaluated.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Mapping
 
 from .model import (
@@ -80,28 +81,28 @@ def is_applicable(state: ApplicabilityState) -> bool:
 
 
 # E6: evidence-age limits per category (§F.3).
-FRESHNESS_LIMITS: Mapping[FreshnessCategory, timedelta] = {
+FRESHNESS_LIMITS: Mapping[FreshnessCategory, timedelta] = MappingProxyType({
     FreshnessCategory.LIVE_FEED: timedelta(hours=24),
     FreshnessCategory.CURATED_TIME_BOUND: timedelta(hours=24),
     FreshnessCategory.FREE_TIER_LIMITS: timedelta(days=7),
     FreshnessCategory.CURATED_STABLE: timedelta(days=7),
-}
+})
 
 # E6: which published caps each category uses. LIVE_FEED is never capped (AM-15 §1).
-_CAPS_USED: Mapping[FreshnessCategory, frozenset[CapSource]] = {
+_CAPS_USED: Mapping[FreshnessCategory, frozenset[CapSource]] = MappingProxyType({
     FreshnessCategory.LIVE_FEED: frozenset(),
     FreshnessCategory.CURATED_TIME_BOUND: frozenset({CapSource.PUBLISHED_EXPIRY}),
     FreshnessCategory.FREE_TIER_LIMITS: frozenset({CapSource.PUBLISHED_EXPIRY, CapSource.PUBLISHED_CHANGE_DATE}),
     FreshnessCategory.CURATED_STABLE: frozenset({CapSource.PUBLISHED_EXPIRY, CapSource.PUBLISHED_CHANGE_DATE}),
-}
+})
 
 # E9: accepted basis kinds per category.
-_BASIS_KINDS: Mapping[FreshnessCategory, frozenset[FreshnessBasisKind]] = {
+_BASIS_KINDS: Mapping[FreshnessCategory, frozenset[FreshnessBasisKind]] = MappingProxyType({
     FreshnessCategory.LIVE_FEED: frozenset({FreshnessBasisKind.OBSERVED}),
     FreshnessCategory.CURATED_TIME_BOUND: frozenset({FreshnessBasisKind.VERIFIED}),
     FreshnessCategory.FREE_TIER_LIMITS: frozenset({FreshnessBasisKind.OBSERVED, FreshnessBasisKind.VERIFIED}),
     FreshnessCategory.CURATED_STABLE: frozenset({FreshnessBasisKind.VERIFIED}),
-}
+})
 
 
 def _known_instant(name: str, value: Value) -> datetime:
