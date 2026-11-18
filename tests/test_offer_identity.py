@@ -224,6 +224,58 @@ class ContentStructureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_offer_state("example/model")
 
+    def test_rejects_duplicate_component_dimension_and_role(self):          # review item 1
+        prov = provenance()
+        group = PriceGroup(Applicability.unrepresented(),
+                           (component(DimensionKind.INPUT_TOKENS, "0", prov),
+                            component(DimensionKind.INPUT_TOKENS, "1", prov)))
+        with self.assertRaises(ValueError):
+            build_offer_state("mpwo1:" + "0" * 64, price_groups=(group,))
+
+    def test_same_dimension_with_other_role_is_allowed(self):
+        prov = provenance()
+        effective = dataclasses.replace(component(DimensionKind.INPUT_TOKENS, "0", prov),
+                                        commercial_role=CommercialRole.EFFECTIVE)
+        group = PriceGroup(Applicability.unrepresented(),
+                           (component(DimensionKind.INPUT_TOKENS, "1", prov), effective))
+        self.assertEqual(len(build_offer_state("mpwo1:" + "0" * 64, price_groups=(group,))
+                             .price_groups[0].components), 2)
+
+    def test_rejects_duplicate_condition_names(self):
+        with self.assertRaises(ValueError):
+            build_offer_state("mpwo1:" + "0" * 64,
+                              conditions=(Condition("a", known("1")), Condition("a", known("2"))))
+
+    def test_rejects_duplicate_uninterpreted_paths(self):
+        with self.assertRaises(ValueError):
+            build_offer_state("mpwo1:" + "0" * 64,
+                              uninterpreted=(uninterpreted_field("$.a", 1), uninterpreted_field("$.a", 2)))
+
+    def test_rejects_price_groups_with_identical_applicability(self):
+        prov = provenance()
+        first = PriceGroup(Applicability.unrepresented(), (component(DimensionKind.INPUT_TOKENS, "0", prov),))
+        second = PriceGroup(Applicability.unrepresented(), (component(DimensionKind.OUTPUT_TOKENS, "0", prov),))
+        with self.assertRaises(ValueError):
+            build_offer_state("mpwo1:" + "0" * 64, price_groups=(first, second))
+
+    def test_direct_construction_rejects_non_canonical_order(self):          # review item 3
+        conditions = (Condition("b", known("1")), Condition("a", known("2")))
+        canonical = build_offer_state("mpwo1:" + "0" * 64, conditions=conditions)
+        with self.assertRaises(ValueError):
+            dataclasses.replace(canonical, conditions=conditions)
+        state = zero_state(provenance())
+        group = state.price_groups[0]
+        reordered = PriceGroup(group.applicability, group.components[::-1])
+        with self.assertRaises(ValueError):
+            dataclasses.replace(state, price_groups=(reordered,))
+        unsorted = build_offer_state("mpwo1:" + "0" * 64, eligibility=(Eligibility(known("all"), ("a", "z")),))
+        with self.assertRaises(ValueError):
+            dataclasses.replace(unsorted, eligibility=(Eligibility(known("all"), ("z", "a")),))
+
+    def test_direct_construction_in_canonical_order_is_accepted(self):
+        state = zero_state(provenance())
+        self.assertEqual(dataclasses.replace(state), state)
+
     def test_dimension_rules(self):                                           # D6
         Dimension(DimensionKind.OTHER, "video_seconds")
         with self.assertRaises(ValueError):

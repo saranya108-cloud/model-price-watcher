@@ -62,6 +62,11 @@ def _sorted_components(components: tuple) -> tuple:
     return tuple(c for c, _ in _ordered(pairs, _component_key))
 
 
+def _require_unique(name: str, keys: list) -> None:
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"duplicate {name} in offer state")
+
+
 def _group_tree(group: PriceGroup) -> Tagged:
     components = _sorted_components(group.components)
     return ("a", (tag(group.applicability), ("a", tuple(_component_tree(c) for c in components))))
@@ -90,6 +95,29 @@ def _parts(price_groups, conditions, eligibility, usage_limits, program_referenc
     )
 
 
+def canonical_collections(price_groups, conditions, eligibility, usage_limits,
+                          program_references, uninterpreted) -> tuple:
+    """The six collections in canonical order (components and requirements sorted too).
+    Raises ValueError for contradictory duplicates: a (dimension, role) twice in one
+    group, a condition name, an uninterpreted field_path, or an applicability twice."""
+    for group in _tuple_of("price_groups", price_groups, PriceGroup):
+        _require_unique("component (dimension, role)",
+                        [_component_key(c) for c in group.components])
+    _require_unique("price group applicability",
+                    [encode_tagged(tag(g.applicability)) for g in price_groups])
+    _require_unique("condition name",
+                    [c.name for c in _tuple_of("conditions", conditions, Condition)])
+    _require_unique("uninterpreted field_path",
+                    [f.field_path for f in _tuple_of("uninterpreted", uninterpreted, UninterpretedField)])
+    price_groups = tuple(PriceGroup(g.applicability, _sorted_components(g.components))
+                         for g in price_groups)
+    eligibility = tuple(Eligibility(e.audience, tuple(sorted(e.requirements)))
+                        for e in _tuple_of("eligibility", eligibility, Eligibility))
+    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
+                   uninterpreted)
+    return tuple(tuple(item for item, _ in part) for part in parts)
+
+
 def content_tree(*, price_groups, conditions, eligibility, usage_limits, program_references,
                  uninterpreted) -> Tagged:
     """The AM-8 §3 commercial-content projection in the D10 layout. Provenance,
@@ -110,19 +138,13 @@ def content_digest(*, price_groups, conditions, eligibility, usage_limits, progr
 def build_offer_state(offer_id: str, *, price_groups=(), conditions=(), eligibility=(),
                       usage_limits=(), program_references=(), uninterpreted=()) -> OfferState:
     """The supported OfferState constructor: stores every collection in canonical order."""
-    price_groups = tuple(PriceGroup(g.applicability, _sorted_components(g.components))
-                         for g in _tuple_of("price_groups", price_groups, PriceGroup))
-    eligibility = tuple(Eligibility(e.audience, tuple(sorted(e.requirements)))
-                        for e in _tuple_of("eligibility", eligibility, Eligibility))
-    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
-                   uninterpreted)
-    ordered = [tuple(item for item, _ in part) for part in parts]
+    ordered = canonical_collections(price_groups, conditions, eligibility, usage_limits,
+                                    program_references, uninterpreted)
     return OfferState(
         offer_id, *ordered,
         content_digest=content_digest(
             price_groups=ordered[0], conditions=ordered[1], eligibility=ordered[2],
             usage_limits=ordered[3], program_references=ordered[4], uninterpreted=ordered[5]))
-
 
 def uninterpreted_field(field_path: str, retained: object,
                         field_class: FieldClass = FieldClass.TERMS_POSSIBLE) -> UninterpretedField:

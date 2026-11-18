@@ -93,6 +93,30 @@ class TagTests(unittest.TestCase):
         self.assertEqual(tag(Pair(1, "x")), ("r", "Pair", (("left", ("d", "1e0")), ("right", ("s", "x")))))
         self.assertEqual(tag(PreTagged(("s", "0"))), ("s", "0"))
 
+    def test_pretagged_accepts_every_tree_tag_produces(self):           # review item 2
+        @dataclass(frozen=True)
+        class Pair:
+            left: int
+            right: str
+
+        class Color(enum.Enum):
+            RED = "r"
+
+        value = [None, True, "s", Decimal("0.10"), 0, datetime(2026, 1, 1, tzinfo=timezone.utc),
+                 Color.RED, {"b": 1, "a": []}, Pair(1, "x"), ()]
+        self.assertEqual(PreTagged(tag(value)).tree, tag(value))
+
+    def test_pretagged_rejects_malformed_trees(self):
+        for bad in (
+            ("d", 1.5), ("d", "1.5"), ("d", "x"), ["s", "x"], ("a", [("n",)]), ("s", 1),
+            ("b", 1), ("n", None), ("q", "x"), ("t", "2026-01-01"), ("e", ""),
+            ("o", (("b", ("n",)), ("a", ("n",)))), ("o", (("a", ("n",)), ("a", ("n",)))),
+            ("r", "Pair", [("left", ("n",))]), ("a", (("s", "x"), 1.0)), (), "s", None,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError):
+                    PreTagged(bad)
+
     def test_rejects_mutable_dataclass(self):
         @dataclass
         class Loose:

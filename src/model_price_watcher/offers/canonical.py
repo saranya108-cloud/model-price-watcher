@@ -29,6 +29,81 @@ class PreTagged:
 
     tree: Tagged
 
+    def __post_init__(self) -> None:
+        _validate_tree(self.tree)
+
+
+def _validate_tree(tree: object) -> None:
+    """Raise TypeError unless ``tree`` is a well-formed, immutable mpw-canon-v1 tree:
+    tuples only, known tags, canonical number and timestamp text, sorted unique keys."""
+    if type(tree) is not tuple or not tree or type(tree[0]) is not str:
+        raise TypeError("a tagged tree is a non-empty tuple starting with its tag")
+    kind, rest = tree[0], tree[1:]
+    if kind == "n":
+        if rest:
+            raise TypeError("a null tree is exactly ('n',)")
+        return
+    if kind in ("b", "s", "d", "t", "e", "a", "o") and len(rest) != 1:
+        raise TypeError(f"a {kind!r} tree has exactly one payload")
+    payload = rest[0] if len(rest) == 1 else None
+    if kind == "b":
+        if type(payload) is not bool:
+            raise TypeError("a boolean tree holds a bool")
+    elif kind == "s":
+        if type(payload) is not str:
+            raise TypeError("a string tree holds a str")
+    elif kind == "e":
+        if type(payload) is not str or not payload:
+            raise TypeError("an enum tree holds a nonblank member name")
+    elif kind == "d":
+        if type(payload) is not str:
+            raise TypeError("a number tree holds canonical number text")
+        try:
+            number = Decimal(payload)
+            canonical = canonical_number(number)
+        except (ArithmeticError, ValueError) as error:
+            raise TypeError("a number tree holds canonical number text") from error
+        if canonical != payload:
+            raise TypeError("a number tree holds canonical number text")
+    elif kind == "t":
+        if type(payload) is not str:
+            raise TypeError("a timestamp tree holds canonical timestamp text")
+        try:
+            parsed = datetime.strptime(payload, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+            canonical = canonical_timestamp(parsed)
+        except ValueError as error:
+            raise TypeError("a timestamp tree holds canonical timestamp text") from error
+        if canonical != payload:
+            raise TypeError("a timestamp tree holds canonical timestamp text")
+    elif kind == "a":
+        if type(payload) is not tuple:
+            raise TypeError("an array tree holds a tuple of trees")
+        for item in payload:
+            _validate_tree(item)
+    elif kind == "o":
+        _validate_pairs(payload, sorted_keys=True)
+    elif kind == "r":
+        if len(rest) != 2 or type(rest[0]) is not str or not rest[0]:
+            raise TypeError("a record tree is ('r', type_name, fields)")
+        _validate_pairs(rest[1], sorted_keys=False)
+    else:
+        raise TypeError(f"unknown tag: {kind!r}")
+
+
+def _validate_pairs(pairs: object, *, sorted_keys: bool) -> None:
+    if type(pairs) is not tuple:
+        raise TypeError("object and record members are a tuple of (name, tree) pairs")
+    names = []
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str:
+            raise TypeError("object and record members are (name, tree) pairs")
+        _validate_tree(pair[1])
+        names.append(pair[0])
+    if len(set(names)) != len(names):
+        raise TypeError("object and record member names are unique")
+    if sorted_keys and names != sorted(names):
+        raise TypeError("object keys are sorted by code point")
+
 
 def canonical_number(value: int | Decimal) -> str:
     """Zero is ``"0"``; otherwise ``<coefficient>e<exponent>`` with trailing zeros stripped."""

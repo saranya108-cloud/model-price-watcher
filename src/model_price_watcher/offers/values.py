@@ -73,6 +73,9 @@ class Value:
                 raise ValueError("a KNOWN value must not be None")
             if type(self.value) is float:
                 raise TypeError("a KNOWN value must never be a float")
+            if isinstance(self.value, datetime) and (
+                    self.value.tzinfo is None or self.value.utcoffset() is None):
+                raise ValueError("a KNOWN datetime must be timezone-aware")
             try:
                 hash(self.value)
             except TypeError as error:

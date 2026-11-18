@@ -57,6 +57,11 @@ class ValueTests(unittest.TestCase):
                     known(bad)
         self.assertEqual(known((1, "x")).value, (1, "x"))
 
+    def test_known_rejects_naive_datetime(self):                              # review item 4
+        with self.assertRaises(ValueError):
+            known(datetime(2026, 12, 1))
+        self.assertEqual(known(NOW).value, NOW)
+
     def test_state_field_rules(self):
         with self.assertRaises(ValueError):
             Value(ValueState.MISSING, Decimal("1"), None, None, None, None)

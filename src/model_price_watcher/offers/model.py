@@ -344,8 +344,12 @@ class OfferState:
         _require_tuple_of("usage_limits", self.usage_limits, UsageLimit)
         _require_tuple_of("program_references", self.program_references, ProgramReference)
         _require_tuple_of("uninterpreted", self.uninterpreted, UninterpretedField)
-        from .identity import content_digest
+        from .identity import canonical_collections, content_digest
 
+        current = (self.price_groups, self.conditions, self.eligibility, self.usage_limits,
+                   self.program_references, self.uninterpreted)
+        if canonical_collections(*current) != current:
+            raise ValueError("offer state collections are not in canonical order")
         expected = content_digest(
             price_groups=self.price_groups, conditions=self.conditions, eligibility=self.eligibility,
             usage_limits=self.usage_limits, program_references=self.program_references,
