@@ -356,3 +356,15 @@ class OfferState:
             uninterpreted=self.uninterpreted)
         if self.content_digest != expected:
             raise ValueError("content_digest does not match the offer state's content")
+
+
+# --- Gate 1b U2: applicability, freshness and status results (F.1–F.4, C.8, AM-15) ---
+
+
+class ApplicabilityState(enum.Enum):
+    NO_DECLARED_RESTRICTION = "no_declared_restriction"
+    APPLICABLE = "applicable"
+    NOT_YET_APPLICABLE = "not_yet_applicable"
+    EXPIRED = "expired"
+    RESTRICTION_UNRESOLVED = "restriction_unresolved"
+    SCHEDULE_UNEVALUATED = "schedule_unevaluated"
