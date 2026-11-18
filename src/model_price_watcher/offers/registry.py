@@ -11,6 +11,10 @@ import enum
 from dataclasses import dataclass
 from decimal import Decimal
 
+from model_price_watcher.acquisition import OPENROUTER_CATALOG_URL
+from model_price_watcher.providers.cheaper_inference import SOURCE_METADATA, SOURCE_URL, STREAM_ID, V1_SOURCE_METADATA
+
+from .canonical import Tagged, canonical_number, digest
 from .model import DiscriminatorKind, ProductDiscriminator, SnapshotInconsistencyReason, UnsupportedSourceReason
 from .values import PolicyRef
 
@@ -407,3 +411,82 @@ def require_declared_discriminator(policy: PolicyDeclaration,
     if discriminator.value not in {value for _, value in emission.value_mapping}:
         raise DiscriminatorEmissionError(
             f"{discriminator!r} is not a declared {discriminator.kind.name} value of {policy.ref!r}")
+
+
+# ---------------------------------------------------------------------------
+# manifest_digest (§D.6; AM-8 §1, prefix mpw-manifest-v1). Every collection is
+# sorted, so declaration order never affects the digest (G13).
+
+def _s(text: str) -> Tagged:
+    return ("s", text)
+
+
+def _d(number: int) -> Tagged:
+    return ("d", canonical_number(number))
+
+
+def _e(member: enum.Enum) -> Tagged:
+    return ("e", member.name)
+
+
+def _a(*items: Tagged) -> Tagged:
+    return ("a", tuple(items))
+
+
+def _binding_tree(binding: SourceBinding) -> Tagged:
+    fixed = _a(*(_a(_s(key), _s(value)) for key, value in sorted(binding.fixed_metadata)))
+    variable = _a(*(_a(_s(f.key), _e(f.rule)) for f in sorted(binding.variable_fields, key=lambda f: f.key)))
+    policy = _a(_s(binding.policy.policy_id), _d(binding.policy.version))
+    return _a(_s(binding.binding_id), _s(binding.provider), _s(binding.location), fixed, variable, policy)
+
+
+def _emission_tree(emission: DiscriminatorEmission) -> Tagged:
+    mapping = _a(*(_a(_s(source), _s(value)) for source, value in sorted(emission.value_mapping)))
+    return _a(_e(emission.kind), _s(emission.source_field_path), _s(emission.selection_semantics_ref), mapping)
+
+
+def _policy_tree(policy: PolicyDeclaration) -> Tagged:
+    kinds = _a(*(_e(kind) for kind in sorted(policy.discriminator_kinds, key=lambda k: k.name)))
+    emissions = _a(*(_emission_tree(e) for e in sorted(policy.emissions, key=lambda e: e.kind.name)))
+    return _a(_s(policy.ref.policy_id), _d(policy.ref.version), _e(policy.posture), kinds, emissions)
+
+
+def manifest_tree(manifest: Manifest) -> Tagged:
+    """The canonical tagged tree of ``manifest``, in the Task 4 layout."""
+    validate_manifest(manifest)
+    bindings = _a(*(_binding_tree(b) for b in sorted(manifest.bindings, key=lambda b: b.binding_id)))
+    policies = _a(*(_policy_tree(p) for p in sorted(manifest.policies, key=lambda p: p.ref.policy_id)))
+    rules = _a(*(_a(_s(r.rule_id), _d(r.version))
+                 for r in sorted(manifest.classification_rules, key=lambda r: r.rule_id)))
+    return _a(bindings, policies, rules)
+
+
+def manifest_digest(manifest: Manifest) -> str:
+    return digest("mpw-manifest-v1", manifest_tree(manifest))
+
+
+# ---------------------------------------------------------------------------
+# The production manifest (§D.3). Zero emission contracts (AM-7 §7; OI-14) and,
+# until U6, no classification rules (G12).
+
+OPENROUTER_ACQUISITION_CONTRACT = "openrouter-models-v1"   # G14: pinned against acquisition._CONTRACT by test
+
+_OPENROUTER = PolicyRef("mpw-offers-openrouter", 1)
+_CI_V1 = PolicyRef("mpw-offers-ci-v1", 1)
+_CI_V2 = PolicyRef("mpw-offers-ci-v2", 1)
+
+POLICY_MANIFEST: Manifest = Manifest(
+    bindings=(
+        SourceBinding("openrouter.api.v1", "openrouter", OPENROUTER_CATALOG_URL,
+                      (("acquisition_contract", OPENROUTER_ACQUISITION_CONTRACT),),
+                      (VariableField("total_count", VariableRule.ROW_COUNT),), _OPENROUTER),
+        SourceBinding("ci.public.v1", STREAM_ID, SOURCE_URL, tuple(sorted(V1_SOURCE_METADATA.items())), (), _CI_V1),
+        SourceBinding("ci.public.v2", STREAM_ID, SOURCE_URL, tuple(sorted(SOURCE_METADATA.items())), (), _CI_V2),
+    ),
+    policies=(
+        PolicyDeclaration(_OPENROUTER, PolicyPosture.INTERPRETING, (), ()),
+        PolicyDeclaration(_CI_V1, PolicyPosture.INTERPRETING, (), ()),
+        PolicyDeclaration(_CI_V2, PolicyPosture.EVIDENCE_ONLY, (), ()),
+    ),
+    classification_rules=(),
+)

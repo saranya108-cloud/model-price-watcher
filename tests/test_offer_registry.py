@@ -11,10 +11,10 @@ from model_price_watcher.offers.model import (
     DiscriminatorKind, ProductDiscriminator, SnapshotInconsistencyReason, UnsupportedSourceReason,
 )
 from model_price_watcher.offers.registry import (
-    ClassificationRule, DiscriminatorEmission, DiscriminatorEmissionError, Manifest, PolicyDeclaration,
-    PolicyPosture, RecognitionOutcome, RegistryError, SourceBinding, SourceRecognition, VariableField,
-    VariableRule, declaration_for, emit_discriminator, recognize_source, require_declared_discriminator,
-    validate_manifest,
+    OPENROUTER_ACQUISITION_CONTRACT, POLICY_MANIFEST, ClassificationRule, DiscriminatorEmission,
+    DiscriminatorEmissionError, Manifest, PolicyDeclaration, PolicyPosture, RecognitionOutcome, RegistryError,
+    SourceBinding, SourceRecognition, VariableField, VariableRule, declaration_for, emit_discriminator,
+    manifest_digest, manifest_tree, recognize_source, require_declared_discriminator, validate_manifest,
 )
 from model_price_watcher.offers.values import PolicyRef
 
@@ -263,6 +263,112 @@ class EmissionTests(unittest.TestCase):
         with self.assertRaises(TypeError): emit_discriminator(REF, K.SERVICE_TIER_PRODUCT, "flex")
         with self.assertRaises(TypeError): emit_discriminator(F_POLICY, "SERVICE_TIER_PRODUCT", "flex")
         with self.assertRaises(TypeError): require_declared_discriminator(F_POLICY, ("SERVICE_TIER_PRODUCT", "flex"))
+
+
+FICTIONAL_DIGEST = "674f351ce7ef22d73e3c5d7d710481c0effe0088988e46b23f19f3463a4b49d3"
+PRODUCTION_DIGEST = "27380362042ced35461e64d498cfc1774d64f9eb30d51879715a38177629813f"
+
+
+class ManifestDigestTests(unittest.TestCase):
+    def test_golden_text_and_digest(self):
+        self.assertEqual(encode_tagged(manifest_tree(FICTIONAL)),
+            '["a",[["a",[["a",[["s","fictional.api.v1"],["s","fictional"],["s","https://fictional.example/models"],'
+            '["a",[["a",[["s","contract"],["s","fictional-v1"]]]]],["a",[["a",[["s","total_count"],["e","ROW_COUNT"]]]]],'
+            '["a",[["s","mpw-offers-fictional"],["d","1e0"]]]]]]],'
+            '["a",[["a",[["s","mpw-offers-fictional"],["d","1e0"],["e","INTERPRETING"],["a",[["e","SERVICE_TIER_PRODUCT"]]],'
+            '["a",[["a",[["e","SERVICE_TIER_PRODUCT"],["s","$.tier"],["s","fictional-docs#tiers"],'
+            '["a",[["a",[["s","flex"],["s","flex"]]],["a",[["s","priority"],["s","priority"]]]]]]]]]]]]],'
+            '["a",[["a",[["s","fictional-rule"],["d","1e0"]]]]]]]')
+        self.assertEqual(manifest_digest(FICTIONAL), FICTIONAL_DIGEST)
+
+    def test_declaration_order_does_not_matter(self):
+        tier = dataclasses.replace(TIER, value_mapping=tuple(reversed(TIER.value_mapping)))
+        policy = dataclasses.replace(F_POLICY, emissions=(tier,))
+        self.assertEqual(manifest_digest(Manifest((F_BINDING,), (policy,), (RULE,))), FICTIONAL_DIGEST)
+        second = binding(binding_id="a.first", provider="other")
+        self.assertEqual(manifest_digest(Manifest((F_BINDING, second), (F_POLICY,), ())),
+                         manifest_digest(Manifest((second, F_BINDING), (F_POLICY,), ())))
+
+    def test_pf7_any_manifest_change_changes_the_digest(self):
+        ref2 = PolicyRef("mpw-offers-fictional", 2)
+        wider = dataclasses.replace(TIER, value_mapping=TIER.value_mapping + (("batch", "batch"),))
+        variants = [
+            Manifest((F_BINDING,), (F_POLICY,), (ClassificationRule("fictional-rule", 2),)),   # rule state
+            Manifest((F_BINDING,), (F_POLICY,), ()),
+            Manifest((binding(location=URL + "?v=2"),), (F_POLICY,), (RULE,)),
+            Manifest((binding(fixed_metadata=(("contract", "fictional-v2"),)),), (F_POLICY,), (RULE,)),
+            Manifest((binding(variable_fields=()),), (F_POLICY,), (RULE,)),
+            Manifest((binding(policy=ref2),), (dataclasses.replace(F_POLICY, ref=ref2),), (RULE,)),
+            Manifest((F_BINDING,), (dataclasses.replace(F_POLICY, posture=PolicyPosture.EVIDENCE_ONLY),), (RULE,)),
+            Manifest((F_BINDING,), (dataclasses.replace(F_POLICY, emissions=(wider,)),), (RULE,)),
+            Manifest((F_BINDING,), (PLAIN,), (RULE,)),
+        ]
+        digests = [manifest_digest(m) for m in variants]
+        self.assertEqual(digests[0], "76d0c318daee5a8a8defdc45572ede46615f8fc3eccaabbc7c8260a8e8e765d2")
+        self.assertEqual(len(set(digests + [FICTIONAL_DIGEST])), len(variants) + 1)
+
+    def test_digest_revalidates(self):
+        broken = Manifest((F_BINDING,), (F_POLICY,), ())
+        object.__setattr__(broken, "policies", ())
+        with self.assertRaises(RegistryError): manifest_digest(broken)
+
+
+class ProductionManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.by_id = {b.binding_id: b for b in POLICY_MANIFEST.bindings}
+
+    def test_bindings(self):
+        self.assertEqual(set(self.by_id), {"openrouter.api.v1", "ci.public.v1", "ci.public.v2"})
+        o, v1, v2 = (self.by_id[k] for k in ("openrouter.api.v1", "ci.public.v1", "ci.public.v2"))
+        self.assertEqual((o.provider, o.location), ("openrouter", acquisition.OPENROUTER_CATALOG_URL))
+        self.assertEqual(dict(o.fixed_metadata), {"acquisition_contract": "openrouter-models-v1"})
+        self.assertEqual(o.variable_fields, (VariableField("total_count", VariableRule.ROW_COUNT),))
+        for b, fixed in ((v1, legacy.V1_SOURCE_METADATA), (v2, legacy.SOURCE_METADATA)):
+            self.assertEqual((b.provider, b.location), (legacy.STREAM_ID, legacy.SOURCE_URL))
+            self.assertEqual(dict(b.fixed_metadata), fixed)
+            self.assertEqual(b.variable_fields, ())
+        self.assertEqual([(b.policy.policy_id, b.policy.version) for b in (o, v1, v2)],
+                         [("mpw-offers-openrouter", 1), ("mpw-offers-ci-v1", 1), ("mpw-offers-ci-v2", 1)])
+
+    def test_contract_literal_is_pinned(self):                                 # §H
+        self.assertEqual(OPENROUTER_ACQUISITION_CONTRACT, acquisition._CONTRACT)
+
+    def test_policies_and_oi14_zero_emission_contracts(self):
+        postures = {p.ref.policy_id: p.posture for p in POLICY_MANIFEST.policies}
+        self.assertEqual(postures, {"mpw-offers-openrouter": PolicyPosture.INTERPRETING,
+                                    "mpw-offers-ci-v1": PolicyPosture.INTERPRETING,
+                                    "mpw-offers-ci-v2": PolicyPosture.EVIDENCE_ONLY})
+        for policy in POLICY_MANIFEST.policies:
+            self.assertEqual((policy.discriminator_kinds, policy.emissions), ((), ()))
+        self.assertEqual(POLICY_MANIFEST.classification_rules, ())
+
+    def test_manifest_is_immutable_and_valid(self):
+        self.assertIsNone(validate_manifest(POLICY_MANIFEST))
+        hash(POLICY_MANIFEST)                                                   # tuples and str all the way down
+        self.assertIs(type(self.by_id["ci.public.v1"].fixed_metadata), tuple)
+
+    def test_production_digest(self):
+        self.assertEqual(manifest_digest(POLICY_MANIFEST), PRODUCTION_DIGEST)
+
+    def test_recognizes_real_source_shapes(self):
+        def outcome(provider, location, metadata, rows=0):
+            r = recognize_source(POLICY_MANIFEST, provider=provider, location=location, metadata=metadata, row_count=rows)
+            return (r.binding.binding_id if r.binding else None, r.unsupported_reason, r.inconsistency_reason)
+        OR, CI = acquisition.OPENROUTER_CATALOG_URL, legacy.SOURCE_URL
+        contract = {"acquisition_contract": "openrouter-models-v1"}
+        self.assertEqual(outcome("openrouter", OR, dict(contract, total_count=Decimal("2")), 2),
+                         ("openrouter.api.v1", None, None))
+        self.assertEqual(outcome("openrouter", OR, contract), (None, U.KEY_SET_MISMATCH, None))
+        self.assertEqual(outcome("openrouter", CI, dict(contract, total_count=0)), (None, U.LOCATION_MISMATCH, None))
+        self.assertEqual(outcome("openrouter", OR, dict(contract, total_count=Decimal("3")), 2),
+                         ("openrouter.api.v1", None, S.TOTAL_COUNT_MISMATCH))
+        self.assertEqual(outcome(legacy.STREAM_ID, CI, dict(legacy.V1_SOURCE_METADATA), 5), ("ci.public.v1", None, None))
+        self.assertEqual(outcome(legacy.STREAM_ID, CI, dict(legacy.SOURCE_METADATA), 97), ("ci.public.v2", None, None))
+        self.assertEqual(outcome(legacy.STREAM_ID, CI, dict(legacy.SOURCE_METADATA, interpretation_policy="v3")),
+                         (None, U.CONTRACT_VALUE_MISMATCH, None))
+        self.assertEqual(outcome(legacy.STREAM_ID, CI, dict(legacy.SOURCE_METADATA, total_count=97), 97),
+                         (None, U.KEY_SET_MISMATCH, None))
+        self.assertEqual(outcome("deepinfra", OR, contract), (None, U.UNKNOWN_PROVIDER, None))
 
 
 if __name__ == "__main__":
