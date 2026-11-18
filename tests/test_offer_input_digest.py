@@ -239,5 +239,100 @@ class InputDigestRejectionTests(unittest.TestCase):
             input_digest({"fictional": (frame(1, T0, src=SourceMetadata(URL, {"total_count": 0.0})),)})
 
 
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def read_frames(connection, *providers):
+    return {name: tuple(SnapshotFrame(snapshot, rows) for snapshot, rows in storage.get_successful_history(connection, name))
+            for name in providers}
+
+
+class StoredHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def database(self, name):
+        connection = storage.open_database(os.path.join(self.directory.name, name))
+        self.addCleanup(connection.close)
+        return connection
+
+    def write_openrouter(self, connection, at, text):
+        count = len(openrouter.parse_catalog(text, observed_at=at, source=SourceMetadata(
+            acquisition.OPENROUTER_CATALOG_URL, {"acquisition_contract": "openrouter-models-v1"})).observations)
+        src = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
+                             {"acquisition_contract": "openrouter-models-v1", "total_count": count})
+        parsed = openrouter.parse_catalog(text, observed_at=at, source=src)
+        self.assertTrue(parsed.accepted)
+        storage.write_snapshot(connection, provider="openrouter", started_at=at, completed_at=at, source=src,
+                               observations=parsed.observations)
+
+    def write_ci_v1(self, connection, at):
+        src = SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA))
+        parsed = legacy.parse_catalog((FIXTURES / "cheaper_inference_public_catalog.json").read_text(encoding="utf-8"),
+                                      observed_at=at, source=src)
+        self.assertTrue(parsed.accepted)
+        storage.write_snapshot(connection, provider=legacy.STREAM_ID, started_at=at, completed_at=at, source=src,
+                               observations=parsed.observations)
+
+    def fill(self, connection):
+        catalog = (FIXTURES / "openrouter_catalog.json").read_text(encoding="utf-8")
+        self.write_openrouter(connection, T0, catalog)
+        self.write_openrouter(connection, T0 + DAY, catalog)
+        self.write_ci_v1(connection, T0)
+
+    def test_same_history_in_two_databases_has_one_digest(self):
+        first, second = self.database("a.sqlite"), self.database("b.sqlite")
+        self.fill(first)
+        self.fill(second)
+        names = ("openrouter", legacy.STREAM_ID)
+        one = input_digest(read_frames(first, *names))
+        self.assertEqual(one, input_digest(read_frames(first, *names)))
+        self.assertEqual(one, input_digest(read_frames(second, *names)))
+        self.assertEqual(one, digest("mpw-input-v1", input_tree(read_frames(first, *names))))
+
+    def test_stored_quote_and_rows_are_covered(self):
+        connection = self.database("a.sqlite")
+        self.fill(connection)
+        frames = read_frames(connection, "openrouter", legacy.STREAM_ID)
+        self.assertEqual([len(f.observations) for f in frames["openrouter"]], [5, 5])
+        (ci,) = frames[legacy.STREAM_ID]
+        self.assertIsNotNone(ci.observations[0].advertised_quote)
+        base = input_digest(frames)
+        row = ci.observations[0]
+        other_quote = dataclasses.replace(row.advertised_quote, output_usd_per_million=None)
+        changed = dict(frames)
+        changed[legacy.STREAM_ID] = (SnapshotFrame(ci.snapshot, (dataclasses.replace(row, advertised_quote=other_quote),)),)
+        self.assertNotEqual(input_digest(changed), base)
+
+    def test_hi3_empty_snapshot_appended_through_storage(self):
+        connection = self.database("a.sqlite")
+        self.fill(connection)
+        before = input_digest(read_frames(connection, "openrouter"))
+        self.write_openrouter(connection, T0 + 2 * DAY, '{"data": []}')
+        frames = read_frames(connection, "openrouter")
+        self.assertEqual([len(f.observations) for f in frames["openrouter"]], [5, 5, 0])
+        self.assertNotEqual(input_digest(frames), before)
+
+    def test_stored_decimal_count_equals_the_integer_spelling(self):
+        connection = self.database("a.sqlite")
+        self.fill(connection)
+        frames = read_frames(connection, "openrouter")
+        stored = frames["openrouter"][0].snapshot.source.metadata["total_count"]
+        self.assertIs(type(stored), Decimal)
+        as_int = {"openrouter": tuple(
+            SnapshotFrame(dataclasses.replace(f.snapshot, source=SourceMetadata(
+                f.snapshot.source.location, dict(f.snapshot.source.metadata, total_count=int(stored)))), f.observations)
+            for f in frames["openrouter"])}
+        self.assertEqual(input_digest(as_int), input_digest(frames))
+
+    def test_requested_provider_with_no_history(self):                           # PF-12 through storage
+        connection = self.database("a.sqlite")
+        self.fill(connection)
+        frames = read_frames(connection, "openrouter", "never.scanned")
+        self.assertEqual(frames["never.scanned"], ())
+        self.assertNotEqual(input_digest(frames), input_digest(read_frames(connection, "openrouter")))
+
+
 if __name__ == "__main__":
     unittest.main()
