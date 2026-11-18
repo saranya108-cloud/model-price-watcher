@@ -7,14 +7,14 @@ is normalized, case-folded, stripped or parsed.
 from __future__ import annotations
 
 import enum
-import re
 from dataclasses import dataclass
 
 from .canonical import PreTagged
 from .values import FieldClass, ProvenanceRecord, Value, not_represented
 
 IDENTITY_SCHEME = "mpw-offer-identity-v1"
-_OFFER_ID = re.compile(r"mpwo1:[0-9a-f]{64}")
+_OFFER_ID_PREFIX = "mpwo1:"
+_HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 def _require_identity_text(name: str, value: object) -> None:
@@ -334,7 +334,9 @@ class OfferState:
 
     def __post_init__(self) -> None:
         _require_type("offer_id", self.offer_id, str)
-        if _OFFER_ID.fullmatch(self.offer_id) is None:
+        hex_part = self.offer_id[len(_OFFER_ID_PREFIX):]
+        if (not self.offer_id.startswith(_OFFER_ID_PREFIX) or len(hex_part) != 64
+                or not set(hex_part) <= _HEX_DIGITS):
             raise ValueError("offer_id must be 'mpwo1:' followed by 64 lowercase hex digits")
         _require_tuple_of("price_groups", self.price_groups, PriceGroup)
         _require_tuple_of("conditions", self.conditions, Condition)
