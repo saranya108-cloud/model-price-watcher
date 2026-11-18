@@ -12,8 +12,8 @@ from datetime import datetime, timedelta
 from typing import Mapping
 
 from .model import (
-    ApplicabilityState, CapSource, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory,
-    FreshnessState, TimeRestriction, TimeRestrictionKind,
+    ApplicabilityState, CapSource, CurrentStatus, FreshnessAssessment, FreshnessBasisKind,
+    FreshnessCategory, FreshnessState, NotCurrentReason, Presence, TimeRestriction, TimeRestrictionKind,
 )
 from .values import Value, ValueState
 
@@ -154,3 +154,36 @@ def assess_freshness(category: FreshnessCategory, basis_kind: FreshnessBasisKind
             cap_source, deadline = source, instant
     state = FreshnessState.FRESH if now < deadline else FreshnessState.STALE
     return FreshnessAssessment(category, basis_kind, basis_time, deadline, cap_source, state)
+
+
+def summarize_status(presence: Presence, freshness: FreshnessState | None,
+                     group_states: tuple[ApplicabilityState, ...]) -> CurrentStatus:
+    """Summary current status from the separate facts (AM-15 §5–6).
+
+    Current iff present, fresh and at least one group applicable. Group reasons count
+    only when no group applies; every reason found is kept, in priority order.
+    """
+    if type(presence) is not Presence:
+        raise TypeError("presence must be a Presence")
+    if freshness is not None and type(freshness) is not FreshnessState:
+        raise TypeError("freshness must be a FreshnessState or None")
+    if type(group_states) is not tuple or any(type(s) is not ApplicabilityState for s in group_states):
+        raise TypeError("group_states must be a tuple of ApplicabilityState")
+    if presence is Presence.PRESENT:
+        if not group_states:
+            raise ValueError("a PRESENT offer has at least one price group")       # E12
+        if freshness is None:
+            raise ValueError("a PRESENT offer requires a freshness state")
+    reasons: set[NotCurrentReason] = set()
+    if presence is not Presence.PRESENT:
+        reasons.add(NotCurrentReason[presence.name])
+    if freshness is FreshnessState.UNVERIFIABLE:
+        reasons.add(NotCurrentReason.UNVERIFIABLE)
+    elif freshness is FreshnessState.STALE:
+        reasons.add(NotCurrentReason.STALE)
+    if not any(is_applicable(state) for state in group_states):
+        reasons.update(NotCurrentReason[state.name] for state in group_states)
+    if not reasons:
+        return CurrentStatus(True, None, ())
+    ordered = tuple(reason for reason in NotCurrentReason if reason in reasons)
+    return CurrentStatus(False, ordered[0], ordered)

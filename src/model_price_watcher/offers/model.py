@@ -419,3 +419,59 @@ class FreshnessAssessment:
                 or self.deadline.utcoffset() is None:
             raise ValueError("deadline must be a timezone-aware datetime")
         _require_type("cap_source", self.cap_source, CapSource)
+
+
+class Presence(enum.Enum):
+    """AM-15 §5: whether the offer is in the latest snapshot. U3 decides it."""
+
+    PRESENT = "present"
+    ABSENT_FROM_LATEST = "absent_from_latest"
+    LATEST_ROW_INCONSISTENT = "latest_row_inconsistent"
+    LATEST_SNAPSHOT_INCONSISTENT = "latest_snapshot_inconsistent"
+    LATEST_SNAPSHOT_UNSUPPORTED = "latest_snapshot_unsupported"
+    LATEST_EVIDENCE_ONLY = "latest_evidence_only"
+
+
+class NotCurrentReason(enum.Enum):
+    """AM-15 §6 reasons; declaration order is the summary priority."""
+
+    LATEST_SNAPSHOT_UNSUPPORTED = "latest_snapshot_unsupported"
+    LATEST_SNAPSHOT_INCONSISTENT = "latest_snapshot_inconsistent"
+    LATEST_ROW_INCONSISTENT = "latest_row_inconsistent"
+    LATEST_EVIDENCE_ONLY = "latest_evidence_only"
+    ABSENT_FROM_LATEST = "absent_from_latest"
+    UNVERIFIABLE = "unverifiable"
+    STALE = "stale"
+    RESTRICTION_UNRESOLVED = "restriction_unresolved"
+    EXPIRED = "expired"
+    NOT_YET_APPLICABLE = "not_yet_applicable"
+    SCHEDULE_UNEVALUATED = "schedule_unevaluated"
+
+
+_REASON_PRIORITY = {reason: index for index, reason in enumerate(NotCurrentReason)}
+
+
+@dataclass(frozen=True)
+class CurrentStatus:
+    """AM-15 §6 summary: ``all_reasons`` is in priority order without repeats and
+    ``primary_reason`` is its first element; a current status has neither."""
+
+    current: bool
+    primary_reason: NotCurrentReason | None
+    all_reasons: tuple[NotCurrentReason, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("current", self.current, bool)
+        _require_tuple_of("all_reasons", self.all_reasons, NotCurrentReason)
+        if self.current:
+            if self.primary_reason is not None or self.all_reasons:
+                raise ValueError("a current status carries no reasons")
+            return
+        if not self.all_reasons:
+            raise ValueError("a not-current status needs at least one reason")
+        ranks = [_REASON_PRIORITY[reason] for reason in self.all_reasons]
+        if any(later <= earlier for earlier, later in zip(ranks, ranks[1:])):
+            raise ValueError("all_reasons must be in priority order without repeats")
+        _require_type("primary_reason", self.primary_reason, NotCurrentReason)
+        if self.primary_reason is not self.all_reasons[0]:
+            raise ValueError("primary_reason must be the first of all_reasons")

@@ -5,10 +5,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from model_price_watcher.offers.model import (
-    ApplicabilityState, CapSource, FreshnessBasisKind, FreshnessCategory, FreshnessState, TimeRestriction,
+    ApplicabilityState, CapSource, CurrentStatus, FreshnessBasisKind, FreshnessCategory, FreshnessState,
+    NotCurrentReason, Presence, TimeRestriction,
 )
 from model_price_watcher.offers.temporal import (
-    assess_freshness, evaluate_restriction, is_applicable, require_now,
+    assess_freshness, evaluate_restriction, is_applicable, require_now, summarize_status,
 )
 from model_price_watcher.offers.values import (
     known, malformed, missing, not_applicable, not_published, not_represented, null,
@@ -173,6 +174,65 @@ class FreshnessTests(unittest.TestCase):
     def test_freshness_ignores_applicability_inputs(self):          # F.1 independence
         self.assertEqual([p.name for p in inspect.signature(assess_freshness).parameters.values()],
                          ["category", "basis_kind", "basis_time", "now", "published_expiry", "published_change_date"])
+
+
+P, R = Presence, NotCurrentReason
+
+
+class StatusTests(unittest.TestCase):
+    def test_current(self):
+        status = summarize_status(P.PRESENT, F.FRESH, (A.NO_DECLARED_RESTRICTION,))
+        self.assertEqual((status.current, status.primary_reason, status.all_reasons), (True, None, ()))
+
+    def test_tp4_stale_but_applicable(self):
+        status = summarize_status(P.PRESENT, F.STALE, (A.APPLICABLE,))
+        self.assertEqual((status.current, status.primary_reason, status.all_reasons), (False, R.STALE, (R.STALE,)))
+
+    def test_tp9_expired_group_plus_active_group(self):
+        self.assertTrue(summarize_status(P.PRESENT, F.FRESH, (A.EXPIRED, A.APPLICABLE)).current)
+
+    def test_tp10_stale_and_expired_both_kept(self):
+        status = summarize_status(P.PRESENT, F.STALE, (A.EXPIRED,))
+        self.assertEqual((status.primary_reason, status.all_reasons), (R.STALE, (R.STALE, R.EXPIRED)))
+
+    def test_group_reasons_dropped_when_any_group_applies(self):
+        status = summarize_status(P.PRESENT, F.STALE, (A.EXPIRED, A.APPLICABLE))
+        self.assertEqual(status.all_reasons, (R.STALE,))
+
+    def test_tp11_priority_is_enum_order(self):
+        self.assertEqual([r.name for r in R], [
+            "LATEST_SNAPSHOT_UNSUPPORTED", "LATEST_SNAPSHOT_INCONSISTENT", "LATEST_ROW_INCONSISTENT",
+            "LATEST_EVIDENCE_ONLY", "ABSENT_FROM_LATEST", "UNVERIFIABLE", "STALE",
+            "RESTRICTION_UNRESOLVED", "EXPIRED", "NOT_YET_APPLICABLE", "SCHEDULE_UNEVALUATED"])
+        groups = (A.SCHEDULE_UNEVALUATED, A.NOT_YET_APPLICABLE, A.EXPIRED, A.RESTRICTION_UNRESOLVED, A.EXPIRED)
+        status = summarize_status(P.PRESENT, F.UNVERIFIABLE, groups)
+        self.assertEqual(status.all_reasons, (R.UNVERIFIABLE, R.RESTRICTION_UNRESOLVED, R.EXPIRED,
+                                              R.NOT_YET_APPLICABLE, R.SCHEDULE_UNEVALUATED))
+        self.assertIs(status.primary_reason, R.UNVERIFIABLE)
+
+    def test_presence_reasons_lead(self):
+        for presence in P:
+            if presence is P.PRESENT:
+                continue
+            status = summarize_status(presence, F.STALE, (A.EXPIRED,))
+            self.assertIs(status.primary_reason, R[presence.name])
+            self.assertEqual(status.all_reasons, (R[presence.name], R.STALE, R.EXPIRED))
+            bare = summarize_status(presence, None, ())
+            self.assertEqual(bare.all_reasons, (R[presence.name],))
+
+    def test_fresh_present_but_no_group_applies(self):
+        status = summarize_status(P.PRESENT, F.FRESH, (A.NOT_YET_APPLICABLE,))
+        self.assertEqual((status.current, status.all_reasons), (False, (R.NOT_YET_APPLICABLE,)))
+
+    def test_present_requires_groups_and_freshness(self):
+        with self.assertRaises(ValueError): summarize_status(P.PRESENT, F.FRESH, ())
+        with self.assertRaises(ValueError): summarize_status(P.PRESENT, None, (A.APPLICABLE,))
+
+    def test_current_status_record_is_consistent(self):
+        with self.assertRaises(ValueError): CurrentStatus(True, R.STALE, (R.STALE,))
+        with self.assertRaises(ValueError): CurrentStatus(False, None, ())
+        with self.assertRaises(ValueError): CurrentStatus(False, R.EXPIRED, (R.STALE, R.EXPIRED))
+        with self.assertRaises(ValueError): CurrentStatus(False, R.STALE, (R.STALE, R.STALE))
 
 
 if __name__ == "__main__":
