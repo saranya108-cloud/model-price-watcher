@@ -11,7 +11,7 @@ import enum
 from dataclasses import dataclass
 from decimal import Decimal
 
-from .model import DiscriminatorKind, SnapshotInconsistencyReason, UnsupportedSourceReason
+from .model import DiscriminatorKind, ProductDiscriminator, SnapshotInconsistencyReason, UnsupportedSourceReason
 from .values import PolicyRef
 
 
@@ -359,3 +359,51 @@ def recognize_source(manifest: Manifest, *, provider: str, location: str, metada
             if problem is not None:
                 return SourceRecognition(RecognitionOutcome.SNAPSHOT_INCONSISTENT, binding, None, problem)
     return SourceRecognition(RecognitionOutcome.RECOGNIZED, binding, None, None)
+
+
+# ---------------------------------------------------------------------------
+# Runtime enforcement of discriminator emission contracts (AM-7 §2; OI-13).
+
+class DiscriminatorEmissionError(RuntimeError):
+    """A policy emitted a discriminator outside its declared contract (G10). A programming
+    error that propagates; deliberately not a RegistryError."""
+
+
+def _emission_for(policy: object, kind: object) -> DiscriminatorEmission:
+    if type(policy) is not PolicyDeclaration:
+        raise TypeError("policy must be a PolicyDeclaration")
+    if type(kind) is not DiscriminatorKind:
+        raise TypeError("kind must be a DiscriminatorKind")
+    _check_policy(policy)
+    for emission in policy.emissions:
+        if emission.kind is kind:
+            return emission
+    raise DiscriminatorEmissionError(f"{policy.ref!r} declares no emission contract for {kind.name}")
+
+
+def emit_discriminator(policy: PolicyDeclaration, kind: DiscriminatorKind,
+                       source_value: object) -> ProductDiscriminator:
+    """The only way a policy builds a discriminator: map an exact source string through its contract."""
+    emission = _emission_for(policy, kind)
+    if type(source_value) is str:
+        for source, value in emission.value_mapping:
+            if source == source_value:
+                return ProductDiscriminator(kind, value)
+    raise DiscriminatorEmissionError(
+        f"source value {source_value!r} is outside the {kind.name} mapping of {policy.ref!r}")
+
+
+def require_declared_discriminator(policy: PolicyDeclaration,
+                                   discriminator: ProductDiscriminator | None) -> None:
+    """Raise DiscriminatorEmissionError unless ``discriminator`` is None or a mapped value of ``policy``."""
+    if type(policy) is not PolicyDeclaration:
+        raise TypeError("policy must be a PolicyDeclaration")
+    if discriminator is None:
+        _check_policy(policy)
+        return
+    if type(discriminator) is not ProductDiscriminator:
+        raise TypeError("discriminator must be a ProductDiscriminator or None")
+    emission = _emission_for(policy, discriminator.kind)
+    if discriminator.value not in {value for _, value in emission.value_mapping}:
+        raise DiscriminatorEmissionError(
+            f"{discriminator!r} is not a declared {discriminator.kind.name} value of {policy.ref!r}")

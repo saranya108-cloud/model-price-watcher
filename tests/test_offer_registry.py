@@ -11,9 +11,10 @@ from model_price_watcher.offers.model import (
     DiscriminatorKind, ProductDiscriminator, SnapshotInconsistencyReason, UnsupportedSourceReason,
 )
 from model_price_watcher.offers.registry import (
-    ClassificationRule, DiscriminatorEmission, Manifest, PolicyDeclaration, PolicyPosture, RecognitionOutcome,
-    RegistryError, SourceBinding, SourceRecognition, VariableField, VariableRule, declaration_for,
-    recognize_source, validate_manifest,
+    ClassificationRule, DiscriminatorEmission, DiscriminatorEmissionError, Manifest, PolicyDeclaration,
+    PolicyPosture, RecognitionOutcome, RegistryError, SourceBinding, SourceRecognition, VariableField,
+    VariableRule, declaration_for, emit_discriminator, recognize_source, require_declared_discriminator,
+    validate_manifest,
 )
 from model_price_watcher.offers.values import PolicyRef
 
@@ -225,6 +226,43 @@ class RecognitionTests(unittest.TestCase):
         self.assertEqual([r.name for r in U],
                          ["UNKNOWN_PROVIDER", "LOCATION_MISMATCH", "KEY_SET_MISMATCH", "CONTRACT_VALUE_MISMATCH"])
         self.assertEqual([r.name for r in S], ["TOTAL_COUNT_INVALID", "TOTAL_COUNT_MISMATCH"])
+
+
+class EmissionTests(unittest.TestCase):
+    RENAMED = PolicyDeclaration(REF, PolicyPosture.INTERPRETING, (K.SERVICE_TIER_PRODUCT,), (
+        DiscriminatorEmission(K.SERVICE_TIER_PRODUCT, "$.tier", "fictional-docs#tiers", (("FLEX_TIER", "flex"),)),))
+
+    def test_emits_only_through_the_mapping(self):
+        self.assertEqual(emit_discriminator(F_POLICY, K.SERVICE_TIER_PRODUCT, "flex"),
+                         ProductDiscriminator(K.SERVICE_TIER_PRODUCT, "flex"))
+        self.assertEqual(emit_discriminator(self.RENAMED, K.SERVICE_TIER_PRODUCT, "FLEX_TIER").value, "flex")
+
+    def test_oi13_outside_the_mapping_propagates(self):
+        for source in ("batch", "Flex", " flex", "", 5, None, True, Sneaky("flex")):
+            with self.subTest(source=repr(source)), self.assertRaises(DiscriminatorEmissionError):
+                emit_discriminator(F_POLICY, K.SERVICE_TIER_PRODUCT, source)
+        with self.assertRaises(DiscriminatorEmissionError): emit_discriminator(F_POLICY, K.ROUTE_PRODUCT, "flex")
+        with self.assertRaises(DiscriminatorEmissionError): emit_discriminator(PLAIN, K.SERVICE_TIER_PRODUCT, "flex")
+        with self.assertRaises(DiscriminatorEmissionError):
+            emit_discriminator(self.RENAMED, K.SERVICE_TIER_PRODUCT, "flex")
+
+    def test_emitted_keys_are_checked_against_the_declaration(self):
+        tier = lambda value: ProductDiscriminator(K.SERVICE_TIER_PRODUCT, value)
+        self.assertIsNone(require_declared_discriminator(F_POLICY, None))
+        self.assertIsNone(require_declared_discriminator(PLAIN, None))
+        self.assertIsNone(require_declared_discriminator(F_POLICY, tier("priority")))
+        self.assertIsNone(require_declared_discriminator(self.RENAMED, tier("flex")))
+        for policy, discriminator in [(F_POLICY, tier("batch")), (PLAIN, tier("flex")),
+                                      (self.RENAMED, tier("FLEX_TIER")),
+                                      (F_POLICY, ProductDiscriminator(K.ROUTE_PRODUCT, "flex"))]:
+            with self.assertRaises(DiscriminatorEmissionError): require_declared_discriminator(policy, discriminator)
+
+    def test_error_types(self):
+        self.assertTrue(issubclass(DiscriminatorEmissionError, RuntimeError))
+        self.assertFalse(issubclass(DiscriminatorEmissionError, (RegistryError, ValueError, TypeError)))
+        with self.assertRaises(TypeError): emit_discriminator(REF, K.SERVICE_TIER_PRODUCT, "flex")
+        with self.assertRaises(TypeError): emit_discriminator(F_POLICY, "SERVICE_TIER_PRODUCT", "flex")
+        with self.assertRaises(TypeError): require_declared_discriminator(F_POLICY, ("SERVICE_TIER_PRODUCT", "flex"))
 
 
 if __name__ == "__main__":
