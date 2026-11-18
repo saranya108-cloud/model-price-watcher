@@ -73,6 +73,10 @@ class Value:
                 raise ValueError("a KNOWN value must not be None")
             if type(self.value) is float:
                 raise TypeError("a KNOWN value must never be a float")
+            try:
+                hash(self.value)
+            except TypeError as error:
+                raise TypeError("a KNOWN value must be immutable (hashable)") from error
         elif self.value is not None:
             raise ValueError(f"a {self.state.name} value carries no value")
         uses_raw = self.state in (ValueState.MALFORMED, ValueState.UNSUPPORTED)

@@ -50,6 +50,13 @@ class ValueTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             known(0.0)
 
+    def test_known_rejects_mutable_values(self):
+        for bad in ({"a": 1}, [1], (1, [2]), {1}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError):
+                    known(bad)
+        self.assertEqual(known((1, "x")).value, (1, "x"))
+
     def test_state_field_rules(self):
         with self.assertRaises(ValueError):
             Value(ValueState.MISSING, Decimal("1"), None, None, None, None)
