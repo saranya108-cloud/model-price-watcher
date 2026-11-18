@@ -7,13 +7,19 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "model_price_watcher"
 OFFERS = PACKAGE / "offers"
 OFFERS_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py", "temporal.py",
-                  "registry.py"}
+                  "registry.py", "interpret.py"}
 ALLOWED_STDLIB = {"dataclasses", "enum", "decimal", "datetime", "hashlib", "json", "typing", "__future__",
                   "types"}
 SHIM = "model_price_watcher.providers.cheaper_inference"
 ALLOWED_EXTERNAL = {"registry.py": {("model_price_watcher.acquisition", "OPENROUTER_CATALOG_URL"),
                                     (SHIM, "STREAM_ID"), (SHIM, "SOURCE_URL"),
-                                    (SHIM, "V1_SOURCE_METADATA"), (SHIM, "SOURCE_METADATA")}}
+                                    (SHIM, "V1_SOURCE_METADATA"), (SHIM, "SOURCE_METADATA")},
+                    "interpret.py": {("model_price_watcher.detection", "SnapshotFrame"),
+                                     ("model_price_watcher.models", "AdvertisedQuoteBasis"),
+                                     ("model_price_watcher.models", "AdvertisedTokenQuote"),
+                                     ("model_price_watcher.models", "SourceMetadata"),
+                                     ("model_price_watcher.storage", "ObservationRecord"),
+                                     ("model_price_watcher.storage", "SnapshotRecord")}}
 
 
 def _trees():
@@ -57,9 +63,8 @@ class OffersBoundaryTests(unittest.TestCase):
                     with self.subTest(module=name, imports=module):
                         self.assertLessEqual(pairs, allowed, module)
                         self.assertTrue(all(alias.asname is None for alias in node.names), module)
-            if name == "registry.py":
-                with self.subTest(module=name):
-                    self.assertEqual(imported_external, allowed)
+            with self.subTest(module=name):
+                self.assertEqual(imported_external, allowed)
 
     def test_no_clock_random_float_or_forbidden_names(self):
         for name, tree in _trees().items():
