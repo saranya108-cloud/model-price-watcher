@@ -17,6 +17,7 @@ from model_price_watcher.offers.model import (
     PriceComponent, PriceGroup, ProductDiscriminator, SnapshotInconsistencyReason, SnapshotInterpretation,
     SnapshotOutcome, StateOccurrence, UnsupportedSourceReason,
 )
+from model_price_watcher.offers.reduce import MissingPolicyError, PolicyContractError, interpret_snapshot
 from model_price_watcher.offers.registry import (
     DiscriminatorEmission, DiscriminatorEmissionError, Manifest, PolicyDeclaration, PolicyPosture, RegistryError,
     SourceBinding, VariableField, VariableRule, emit_discriminator,
@@ -286,3 +287,186 @@ class RecordTests(unittest.TestCase):
                      (key, offer_id(key), model, [occurrence()], P.PRESENT),
                      (key, offer_id(key), model, (occurrence(),), "PRESENT")]:
             with self.assertRaises(TypeError): Offer(*args)
+
+
+# ---------------------------------------------------------------------------
+# One snapshot (D.4, D.9; AM-14 §1–§3)
+
+def one(frame, policy=None, policies=None, memo=None):
+    if policies is None:
+        policies = {REF: Fictional() if policy is None else policy, EVIDENCE_REF: evidence_only}
+    if memo is None:
+        return interpret_snapshot(MANIFEST, policies, frame)
+    return interpret_snapshot(MANIFEST, policies, frame, memo)
+
+
+def returning(build):
+    """A Fictional policy whose result is passed through ``build(observation, snapshot, row)``."""
+    class Custom(Fictional):
+        def __call__(self, snapshot, row):
+            return build(super().__call__(snapshot, row), snapshot, row)
+    return Custom()
+
+
+def with_provenance(change):
+    """A Fictional policy whose provenance records are passed through ``change``."""
+    class Custom(Fictional):
+        def provenance(self, snapshot, row):
+            return change(super().provenance(snapshot, row))
+    return Custom()
+
+
+def contract_breakers():
+    """Policies that each break one rule of the reducer's contract (R7, R8)."""
+    replace = dataclasses.replace
+    other = snap(1, {"zzz": "0.10"}).observations[0]
+    only = lambda evidence, ref=REF: NormalizedObservation(evidence, ref, OO.EVIDENCE_ONLY, "why", ())
+    return {
+        "nothing": returning(lambda o, s, r: None),
+        "tuple": returning(lambda o, s, r: (o,)),
+        "suppressed": returning(lambda o, s, r: NormalizedObservation(
+            o.evidence, REF, OO.SUPPRESSED_BY_SNAPSHOT, "KEY_SET_MISMATCH", ())),
+        "other policy ref": returning(lambda o, s, r: only(o.evidence, EVIDENCE_REF)),
+        "other snapshot": returning(lambda o, s, r: only(replace(o.evidence, snapshot_id=99))),
+        "other row": returning(lambda o, s, r: only(row_ref(s, other))),
+        "other time": returning(lambda o, s, r: only(replace(o.evidence, observed_at=r.observed_at + DAY))),
+        "other location": returning(lambda o, s, r: only(replace(o.evidence, source_location=URL + "/x"))),
+        "provenance without evidence": with_provenance(lambda p: replace(p, evidence=())),
+        "provenance of another row": with_provenance(lambda p: replace(p, evidence=p.evidence + (
+            replace(p.evidence[0], offering_id="zzz"),))),
+        "provenance of another snapshot": with_provenance(lambda p: replace(p, evidence=(
+            replace(p.evidence[0], snapshot_id=99),))),
+        "provenance of another policy": with_provenance(lambda p: replace(p, policy=EVIDENCE_REF)),
+    }
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_recognized_snapshot(self):
+        frame = snap(1, {"b": "0.20", "a": {"price": "0.10", "name": "Model A"}})
+        result = one(frame)
+        self.assertEqual((result.snapshot_id, result.policy, result.outcome), (1, REF, SO.INTERPRETED))
+        self.assertEqual((result.unsupported_reason, result.inconsistency_reason, result.affected), (None, None, ()))
+        self.assertEqual([o.evidence.offering_id for o in result.observations], ["a", "b"])   # storage order
+        a, b = result.observations
+        self.assertEqual(a.evidence, row_ref(frame.snapshot, frame.observations[1]))
+        self.assertEqual((a.outcome, a.policy, a.reason, len(a.emitted)), (OO.INTERPRETED, REF, None, 1))
+        self.assertEqual(a.emitted[0].key, OfferKey(IDENTITY_SCHEME, "fictional", "fictional.api", "a", None))
+        self.assertEqual(a.emitted[0].display_name, known("Model A"))
+        self.assertEqual(b.emitted[0].display_name, missing())
+        self.assertNotEqual(a.emitted[0].state.content_digest, b.emitted[0].state.content_digest)
+        self.assertEqual(one(snap(2)).outcome, SO.INTERPRETED)                      # empty and recognized
+
+    def test_unsupported_and_inconsistent_snapshots_suppress_every_row(self):    # D.4 row 3; AM-14 §1–§3
+        U, S = UnsupportedSourceReason, SnapshotInconsistencyReason
+        rows = {"a": "0.10", "b": {"boom": True}}
+        for options, outcome, policy_ref, unsupported, inconsistent in [
+                (dict(extra={"note": "x"}), SO.UNSUPPORTED_SOURCE, None, U.KEY_SET_MISMATCH, None),
+                (dict(location=URL + "/v2"), SO.UNSUPPORTED_SOURCE, None, U.LOCATION_MISMATCH, None),
+                (dict(contract="fictional-v9"), SO.UNSUPPORTED_SOURCE, None, U.CONTRACT_VALUE_MISMATCH, None),
+                (dict(provider="unknown"), SO.UNSUPPORTED_SOURCE, None, U.UNKNOWN_PROVIDER, None),
+                (dict(count=3), SO.SNAPSHOT_INCONSISTENT, REF, None, S.TOTAL_COUNT_MISMATCH),
+                (dict(count=Decimal("1.5")), SO.SNAPSHOT_INCONSISTENT, REF, None, S.TOTAL_COUNT_INVALID)]:
+            with self.subTest(options=options):
+                policy = Fictional()
+                result = one(snap(1, rows, **options), policy)
+                self.assertEqual((result.outcome, result.policy, result.unsupported_reason,
+                                  result.inconsistency_reason), (outcome, policy_ref, unsupported, inconsistent))
+                reason = (unsupported or inconsistent).name
+                self.assertEqual([(o.evidence.offering_id, o.outcome, o.reason, o.policy, o.emitted)
+                                  for o in result.observations],
+                                 [("a", OO.SUPPRESSED_BY_SNAPSHOT, reason, policy_ref, ()),
+                                  ("b", OO.SUPPRESSED_BY_SNAPSHOT, reason, policy_ref, ())])
+                self.assertIsNone(result.observations[0].evidence.source_contract)
+                self.assertEqual(policy.calls, [])                               # row checks never run (AM-14 §3)
+        self.assertEqual(one(snap(1, count=3)).outcome, SO.SNAPSHOT_INCONSISTENT)   # IS-11, snapshot share
+        self.assertEqual(one(snap(1, extra={"note": "x"})).outcome, SO.UNSUPPORTED_SOURCE)
+
+    def test_row_inconsistency_is_scoped_to_the_row(self):                       # D.4 row 1
+        frame = snap(1, {"a": "0.10", "b": {"defect": True}, "c": "0.30"})
+        result = one(frame)
+        self.assertIs(result.outcome, SO.PARTIALLY_INTERPRETED)
+        self.assertEqual([o.outcome for o in result.observations],
+                         [OO.INTERPRETED, OO.ROW_INCONSISTENT, OO.INTERPRETED])
+        self.assertEqual(result.affected,
+                         ((row_ref(frame.snapshot, frame.observations[1]), "fictional_column_mismatch"),))
+
+    def test_partial_and_evidence_only_rows(self):                               # D.9
+        result = one(snap(1, {"a": None, "b": {"no_quote": True}}))
+        self.assertIs(result.outcome, SO.INTERPRETED)
+        a, b = result.observations
+        self.assertIs(a.outcome, OO.PARTIAL)
+        self.assertEqual(a.emitted[0].state.price_groups[0].components[0].amount, null())
+        self.assertEqual((b.outcome, b.reason, b.emitted), (OO.EVIDENCE_ONLY, "fictional_no_quote", ()))
+
+    def test_evidence_only_policy(self):
+        result = one(snap(1, {"a": "0.10"}, contract="fictional-v2"))
+        self.assertEqual((result.outcome, result.policy), (SO.EVIDENCE_ONLY, EVIDENCE_REF))
+        self.assertEqual([(o.outcome, o.reason) for o in result.observations],
+                         [(OO.EVIDENCE_ONLY, "fictional_semantics_unestablished")])
+        self.assertIs(one(snap(2, contract="fictional-v2")).outcome, SO.EVIDENCE_ONLY)
+
+        class Emitting(Fictional):
+            ref = EVIDENCE_REF
+        with self.assertRaises(PolicyContractError):
+            one(snap(1, {"a": "0.10"}, contract="fictional-v2"), policies={EVIDENCE_REF: Emitting()})
+
+    def test_missing_policy_code_fails_loudly(self):                             # R6
+        for frame in (snap(1, {"a": "0.10"}), snap(1), snap(1, {"a": "0.10"}, contract="fictional-v2")):
+            with self.assertRaises(MissingPolicyError): one(frame, policies={})
+        with self.assertRaises(MissingPolicyError): one(snap(1, {"a": "0.10"}), policies={EVIDENCE_REF: evidence_only})
+        self.assertTrue(issubclass(MissingPolicyError, RuntimeError))
+        self.assertFalse(issubclass(MissingPolicyError, (LookupError, ValueError, RegistryError)))
+        self.assertIs(one(snap(1, {"a": "0.10"}, extra={"note": "x"}), policies={}).outcome, SO.UNSUPPORTED_SOURCE)
+        self.assertIs(one(snap(1, {"a": "0.10"}, count=2), policies={}).outcome, SO.SNAPSHOT_INCONSISTENT)
+
+    def test_policies_argument(self):
+        frame = snap(1, {"a": "0.10"})
+        for policies, error in [([(REF, Fictional())], TypeError), ({"mpw-offers-fictional": Fictional()}, TypeError),
+                                ({REF: "code"}, TypeError),
+                                ({REF: Fictional(), PolicyRef("mpw-offers-fictional", 2): Fictional()}, RegistryError),
+                                ({REF: Fictional(), PolicyRef("mpw-offers-other", 1): Fictional()}, RegistryError)]:
+            with self.subTest(policies=repr(policies)[:60]), self.assertRaises(error):
+                one(frame, policies=policies)
+        with self.assertRaises(TypeError): interpret_snapshot(MANIFEST, {REF: Fictional()}, (frame.snapshot, ()))
+        with self.assertRaises(TypeError): interpret_snapshot((MANIFEST,), {REF: Fictional()}, frame)
+
+    def test_policy_exceptions_propagate(self):                                  # D.4 last rule
+        with self.assertRaises(LookupError): one(snap(1, {"a": "0.10", "b": {"boom": True}}))
+
+    def test_oi13_emitted_discriminators_are_checked(self):
+        family = one(snap(1, {"a": {"tiers": ["flex", "priority"]}}))
+        self.assertEqual([e.key.product_discriminator for e in family.observations[0].emitted],
+                         [ProductDiscriminator(K.SERVICE_TIER_PRODUCT, "flex"),
+                          ProductDiscriminator(K.SERVICE_TIER_PRODUCT, "priority")])
+        with self.assertRaises(DiscriminatorEmissionError):                      # through the contract
+            one(snap(1, {"a": {"tiers": ["batch"]}}))
+        # Direct goes around the contract; the reducer still checks what it emitted.
+        self.assertEqual(len(one(snap(1, {"a": {"tiers": ["flex"]}}), Direct()).observations[0].emitted), 1)
+        with self.assertRaises(DiscriminatorEmissionError): one(snap(1, {"a": {"tiers": ["batch"]}}), Direct())
+        with self.assertRaises(DiscriminatorEmissionError): one(snap(1, {"a": {"tiers": ["Flex"]}}), Direct())
+
+        class Route(Direct):
+            kind = K.ROUTE_PRODUCT
+        with self.assertRaises(DiscriminatorEmissionError): one(snap(1, {"a": {"tiers": ["flex"]}}), Route())
+        plain = Manifest(MANIFEST.bindings, (PolicyDeclaration(REF, PolicyPosture.INTERPRETING, (), ()),
+                                              MANIFEST.policies[1]), ())
+        with self.assertRaises(DiscriminatorEmissionError):                      # no contract at all
+            interpret_snapshot(plain, {REF: Direct()}, snap(1, {"a": {"tiers": ["flex"]}}))
+        self.assertFalse(issubclass(DiscriminatorEmissionError, PolicyContractError))
+
+    def test_policy_contract(self):                                              # R7, R8
+        frame = snap(1, {"a": "0.10", "b": "0.20"})
+        for name, policy in contract_breakers().items():
+            with self.subTest(case=name), self.assertRaises(PolicyContractError): one(frame, policy)
+        relabelled = returning(lambda o, s, r: dataclasses.replace(
+            o, evidence=dataclasses.replace(o.evidence, source_contract="any-text")))
+        self.assertIs(one(frame, relabelled).outcome, SO.INTERPRETED)            # the contract label is the policy's
+        self.assertTrue(issubclass(PolicyContractError, RuntimeError))
+        self.assertFalse(issubclass(PolicyContractError, (ValueError, TypeError, RegistryError)))
+
+    def test_inputs_are_not_mutated(self):
+        frame = snap(2, {"b": {"tiers": ["flex"]}, "a": {"price": "0.10", "conditions": {"k": [Decimal("1")]}}})
+        before = copy.deepcopy(frame)
+        one(frame)
+        self.assertEqual(frame, before)
+        self.assertEqual([o.offering_id for o in frame.observations], ["b", "a"])
