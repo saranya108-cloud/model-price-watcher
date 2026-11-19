@@ -8,8 +8,9 @@ PACKAGE = Path(__file__).resolve().parents[1] / "src" / "model_price_watcher"
 OFFERS = PACKAGE / "offers"
 OFFERS_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py", "temporal.py",
                   "registry.py", "interpret.py", "reduce.py"}
+POLICY_MODULES = {"__init__.py", "ci_v2.py"}
 ALLOWED_STDLIB = {"dataclasses", "enum", "decimal", "datetime", "hashlib", "json", "typing", "__future__",
-                  "types"}
+                  "types", "sqlite3"}
 SHIM = "model_price_watcher.providers.cheaper_inference"
 ALLOWED_EXTERNAL = {"registry.py": {("model_price_watcher.acquisition", "OPENROUTER_CATALOG_URL"),
                                     (SHIM, "STREAM_ID"), (SHIM, "SOURCE_URL"),
@@ -19,7 +20,8 @@ ALLOWED_EXTERNAL = {"registry.py": {("model_price_watcher.acquisition", "OPENROU
                                      ("model_price_watcher.models", "AdvertisedTokenQuote"),
                                      ("model_price_watcher.models", "SourceMetadata"),
                                      ("model_price_watcher.storage", "ObservationRecord"),
-                                     ("model_price_watcher.storage", "SnapshotRecord")},
+                                     ("model_price_watcher.storage", "SnapshotRecord"),
+                                     ("model_price_watcher.storage", "get_successful_history")},
                     "reduce.py": {("model_price_watcher.detection", "SnapshotFrame"),
                                   ("model_price_watcher.models", "AdvertisedTokenQuote"),
                                   ("model_price_watcher.storage", "ObservationRecord"),
@@ -27,7 +29,9 @@ ALLOWED_EXTERNAL = {"registry.py": {("model_price_watcher.acquisition", "OPENROU
 
 
 def _trees():
-    return {path.name: ast.parse(path.read_text(encoding="utf-8")) for path in sorted(OFFERS.glob("*.py"))}
+    """Every module of the package by its path under offers/, e.g. 'model.py' or 'policies/ci_v2.py'."""
+    return {path.relative_to(OFFERS).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
+            for path in sorted(OFFERS.rglob("*.py"))}
 
 
 def _imported_modules(tree):
@@ -44,7 +48,10 @@ def _imported_modules(tree):
 class OffersBoundaryTests(unittest.TestCase):
     def test_only_planned_modules_exist(self):
         self.assertEqual({p.name for p in OFFERS.glob("*.py")}, OFFERS_MODULES)
-        self.assertEqual([p for p in OFFERS.iterdir() if p.is_dir() and p.name != "__pycache__"], [])
+        self.assertEqual([p.name for p in OFFERS.iterdir() if p.is_dir() and p.name != "__pycache__"], ["policies"])
+        self.assertEqual({p.name for p in (OFFERS / "policies").glob("*.py")}, POLICY_MODULES)
+        self.assertEqual([p for p in (OFFERS / "policies").iterdir() if p.is_dir() and p.name != "__pycache__"], [])
+        self.assertEqual(set(_trees()), OFFERS_MODULES | {"policies/" + name for name in POLICY_MODULES})
 
     def test_imports_are_stdlib_offers_or_listed_names(self):
         for name, tree in _trees().items():
@@ -114,11 +121,20 @@ class OffersBoundaryTests(unittest.TestCase):
                         self.assertNotEqual(called, "DiscriminatorEmission")
 
     def test_package_init_has_no_reexports(self):
-        body = ast.parse((OFFERS / "__init__.py").read_text(encoding="utf-8")).body
-        self.assertEqual(len(body), 1)
-        self.assertIsInstance(body[0], ast.Expr)
-        self.assertIsInstance(body[0].value, ast.Constant)
-        self.assertIsInstance(body[0].value.value, str)
+        for path in (OFFERS / "__init__.py", OFFERS / "policies" / "__init__.py"):
+            body = ast.parse(path.read_text(encoding="utf-8")).body
+            self.assertEqual(len(body), 1)
+            self.assertIsInstance(body[0], ast.Expr)
+            self.assertIsInstance(body[0].value, ast.Constant)
+            self.assertIsInstance(body[0].value.value, str)
+
+    def test_only_the_entry_point_module_touches_storage(self):               # §D.2
+        for name, tree in _trees().items():
+            imports_sqlite = "sqlite3" in {module.split(".")[0] for module in _imported_modules(tree)}
+            reads_storage = any(isinstance(node, ast.Name) and node.id == "get_successful_history"
+                                for node in ast.walk(tree))
+            with self.subTest(module=name):
+                self.assertEqual((imports_sqlite, reads_storage), (name == "interpret.py",) * 2)
 
 
 if __name__ == "__main__":
