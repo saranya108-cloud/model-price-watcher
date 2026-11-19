@@ -22,7 +22,7 @@ from model_price_watcher.offers.canonical import digest, encode_tagged
 from model_price_watcher.offers.identity import build_offer_state, offer_id
 from model_price_watcher.offers.interpret import (
     InterpretationReport, evaluate_offer, evaluation_digest, evaluation_tree, input_digest, interpret_frames,
-    interpret_with, production_policies, semantic_digest, semantic_tree,
+    interpret_with, production_policies, read_offers, semantic_digest, semantic_tree,
 )
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, CommercialRole, CurrentStatus, Dimension,
@@ -540,3 +540,135 @@ class ProductionEntryPointTests(unittest.TestCase):
         with self.assertRaises(MissingPolicyError): interpret_frames(frames, now=at)
         v1 = ci_frame(1, "a", source=SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA)))
         with self.assertRaises(MissingPolicyError): interpret_frames({legacy.STREAM_ID: (v1,)}, now=at)
+
+
+# ---------------------------------------------------------------------------
+# read_offers (D.2)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+class ReadOffersTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def database(self, name="a.sqlite"):
+        connection = storage.open_database(os.path.join(self.directory.name, name))
+        self.addCleanup(connection.close)
+        return connection
+
+    def write_ci_v2(self, connection, at, rows=2):
+        """One stored v2 snapshot holding the first ``rows`` rows of the retained 97-row fixture."""
+        text = (FIXTURES / "cheaper_inference_public_catalog_g1b_live_01.json").read_text(encoding="utf-8")
+        if rows != 97:
+            text = json.dumps({"models": json.loads(text)["models"][:rows]})
+        parsed = legacy.parse_catalog(text, observed_at=at, source=CI_SOURCE)
+        self.assertTrue(parsed.accepted)
+        storage.write_snapshot(connection, provider=legacy.STREAM_ID, started_at=at, completed_at=at,
+                               source=CI_SOURCE, observations=parsed.observations)
+
+    def write_openrouter(self, connection, at):
+        text = (FIXTURES / "openrouter_catalog.json").read_text(encoding="utf-8")
+        source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
+                                {"acquisition_contract": "openrouter-models-v1", "total_count": 5})
+        parsed = openrouter.parse_catalog(text, observed_at=at, source=source)
+        storage.write_snapshot(connection, provider="openrouter", started_at=at, completed_at=at, source=source,
+                               observations=parsed.observations)
+
+    def test_pr6_g1b_fixture_is_evidence_only(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0, rows=97)
+        self.write_ci_v2(connection, T0 + DAY, rows=97)
+        result = read_offers(connection, providers=(legacy.STREAM_ID,), now=T0 + DAY)
+        (reduction,) = result.reductions
+        self.assertEqual([(s.outcome, s.policy, len(s.observations)) for s in reduction.snapshots],
+                         [(SO.EVIDENCE_ONLY, ci_v2.POLICY, 97)] * 2)
+        self.assertEqual({(o.outcome, o.reason, o.emitted) for s in reduction.snapshots for o in s.observations},
+                         {(OO.EVIDENCE_ONLY, "numeric_scope_semantics_unestablished", ())})
+        self.assertEqual((result.offers, result.evaluations), ((), ()))          # zero offers; FD-20 basis
+        self.assertIs(result.manifest, POLICY_MANIFEST)
+
+    def test_equals_the_pure_entry_point_and_is_repeatable(self):
+        first, second = self.database("a.sqlite"), self.database("b.sqlite")
+        for connection in (first, second):
+            self.write_ci_v2(connection, T0)
+            self.write_ci_v2(connection, T0 + DAY)
+        names, now = (legacy.STREAM_ID, "never.scanned"), T0 + 2 * DAY
+        one = read_offers(first, providers=names, now=now)
+        frames = {name: tuple(SnapshotFrame(snapshot, rows)
+                              for snapshot, rows in storage.get_successful_history(first, name)) for name in names}
+        self.assertEqual(one, interpret_frames(frames, now=now))
+        self.assertEqual(one, read_offers(first, providers=names, now=now))
+        other = read_offers(second, providers=names, now=now)
+        self.assertEqual((one.input_digest, one.semantic_digest, one.evaluation_digest),
+                         (other.input_digest, other.semantic_digest, other.evaluation_digest))
+        self.assertEqual([r.provider for r in one.reductions], [legacy.STREAM_ID, "never.scanned"])
+        self.assertEqual(one.reductions[1], Reduction("never.scanned", (), ()))  # PF-12 through the entry point
+        self.assertEqual(read_offers(first, providers=names + names[::-1], now=now), one)   # deduplicated
+        self.assertNotEqual(read_offers(first, providers=names[:1], now=now).input_digest, one.input_digest)
+        later = read_offers(first, providers=names, now=now + US)
+        self.assertEqual(later.semantic_digest, one.semantic_digest)             # PF-15 through storage
+        self.assertNotEqual(later.evaluation_digest, one.evaluation_digest)
+
+    def test_transaction_belongs_to_whoever_began_it(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0)
+        self.assertFalse(connection.in_transaction)
+        read_offers(connection, providers=(legacy.STREAM_ID,), now=T0)
+        self.assertFalse(connection.in_transaction)                              # ours: ended
+        connection.execute("BEGIN")
+        read_offers(connection, providers=(legacy.STREAM_ID,), now=T0)
+        self.assertTrue(connection.in_transaction)                               # the caller's: left open
+        connection.rollback()
+
+    def test_one_read_transaction_for_all_providers(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0)
+        seen = []
+        real = storage.get_successful_history
+
+        def recording(conn, provider):
+            seen.append((provider, conn.in_transaction))
+            return real(conn, provider)
+        with mock.patch.object(interpret, "get_successful_history", recording):
+            read_offers(connection, providers=("b", legacy.STREAM_ID, "a", "b"), now=T0)
+        self.assertEqual(seen, [("b", True), (legacy.STREAM_ID, True), ("a", True)])
+
+    def test_is6_storage_errors_propagate_unchanged(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0)
+        failure = storage.StorageError("history is unreadable")
+        for begin in (False, True):
+            if begin:
+                connection.execute("BEGIN")
+            with mock.patch.object(interpret, "get_successful_history", side_effect=failure):
+                with self.assertRaises(storage.StorageError) as caught:
+                    read_offers(connection, providers=(legacy.STREAM_ID,), now=T0)
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(connection.in_transaction, begin)                   # ours rolled back; theirs untouched
+        connection.rollback()
+
+    def test_r6_openrouter_history_fails_loudly_until_u4(self):
+        connection = self.database()
+        self.write_openrouter(connection, T0)
+        with self.assertRaises(MissingPolicyError): read_offers(connection, providers=("openrouter",), now=T0)
+        self.assertFalse(connection.in_transaction)
+
+    def test_tp7_and_caller_errors(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0 + DAY)
+        names = (legacy.STREAM_ID,)
+        for now in (T0 + DAY - US, datetime(2026, 12, 1)):
+            with self.assertRaises(ValueError): read_offers(connection, providers=names, now=now)
+        self.assertFalse(connection.in_transaction)
+        with mock.patch.object(interpret, "get_successful_history", side_effect=AssertionError("storage read")):
+            with self.assertRaises(ValueError):                                  # a bad ``now`` fails before any read
+                read_offers(connection, providers=names, now=datetime(2026, 12, 1))
+        with self.assertRaises(TypeError): read_offers("a.sqlite", providers=names, now=T0 + DAY)
+        with self.assertRaises(TypeError): read_offers(connection, providers=[legacy.STREAM_ID], now=T0 + DAY)
+        with self.assertRaises(TypeError): read_offers(connection, providers=legacy.STREAM_ID, now=T0 + DAY)
+        with self.assertRaises(TypeError): read_offers(connection, providers=(5,), now=T0 + DAY)
+        with self.assertRaises(ValueError): read_offers(connection, providers=(" ",), now=T0 + DAY)
+        self.assertFalse(connection.in_transaction)
+        self.assertEqual(read_offers(connection, providers=(), now=T0).reductions, ())

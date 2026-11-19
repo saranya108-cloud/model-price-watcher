@@ -1,21 +1,29 @@
-"""Interpretation inputs for Gate 1b: storage order and the input fingerprint (AM-8 §2; Revision 2 §D.5, §D.7).
+"""Interpretation for Gate 1b: inputs, facts at ``now``, result fingerprints and the entry points
+(AM-8 §2, §4–§5; AM-15 §5–§6; Revision 2 §C.15, §D.2, §D.5–§D.7, §F.3–§F.4).
 
-Pure functions over frames the caller has already read. Nothing here reads
-storage, the clock or the registry. ``input_tree`` is the definition of the
-fingerprint; ``input_digest`` produces the same digest one snapshot at a time,
-so a long history is never held in tree form (H9).
+Everything here except ``read_offers`` is a pure function over frames the caller
+has already read; ``now`` is always a parameter and no clock is read.
+``read_offers`` is the only function in the offers package that touches storage,
+through storage's public reader, in one read transaction.
+
+``input_tree`` and ``semantic_tree`` are the definitions of their fingerprints;
+``input_digest`` and ``semantic_digest`` produce the same digests one snapshot
+(or offer) at a time, so a long history is never held in tree form (H9, T8).
+``reduce`` imports this module, so this module imports ``reduce`` only inside
+functions (T15).
 """
 
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
-from model_price_watcher.storage import ObservationRecord, SnapshotRecord
+from model_price_watcher.storage import ObservationRecord, SnapshotRecord, get_successful_history
 
 from .canonical import Tagged, canonical_number, canonical_timestamp, digest, encode_tagged, tag
 from .identity import content_tree, identity_tree
@@ -480,3 +488,41 @@ def interpret_frames(frames_by_provider: dict, *, now: datetime) -> Interpretati
     """The production entry point over frames already read: the pinned manifest and the policies that
     have code (§D.2, §D.6). Superseded policy versions are not selectable."""
     return interpret_with(POLICY_MANIFEST, production_policies(), frames_by_provider, now=now)
+
+
+# ---------------------------------------------------------------------------
+# Reading storage (§D.2; T14).
+
+def read_offers(connection: sqlite3.Connection, *, providers: tuple[str, ...],
+                now: datetime) -> InterpretationReport:
+    """Read every named provider's successful history in one read transaction, then interpret it.
+
+    Providers are deduplicated, keeping first occurrences. A transaction this function begins
+    is ended before interpretation starts; a caller's transaction is never committed or rolled
+    back. Storage errors propagate unchanged.
+    """
+    if not isinstance(connection, sqlite3.Connection):
+        raise TypeError("connection must be a sqlite3.Connection")
+    _require_type("providers", providers, tuple)
+    for name in providers:
+        _require_type("provider", name, str)
+    require_now(now)
+    owned = False
+    if not connection.in_transaction:
+        connection.execute("BEGIN")
+        owned = True
+    try:
+        frames = {name: tuple(SnapshotFrame(snapshot, rows)
+                              for snapshot, rows in get_successful_history(connection, name))
+                  for name in dict.fromkeys(providers)}
+        if owned:
+            connection.execute("COMMIT")
+    except BaseException as error:
+        if owned:
+            try:
+                if connection.in_transaction:
+                    connection.rollback()
+            except BaseException:
+                raise error
+        raise
+    return interpret_frames(frames, now=now)
