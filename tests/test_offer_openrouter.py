@@ -459,5 +459,170 @@ class ProjectionTests(unittest.TestCase):
                              (y.outcome, y.reason, [(e.key, e.state.content_digest, e.display_name) for e in y.emitted]))
 
 
+# ---------------------------------------------------------------------------
+# Declarations (AM-3 §1–§2, AM-9 §3, AM-10 §1; P17)
+
+class DeclarationTests(unittest.TestCase):
+    def test_policy_ref_is_the_manifests(self):
+        (binding,) = [b for b in POLICY_MANIFEST.bindings if b.binding_id == "openrouter.api.v1"]
+        self.assertEqual(policy.POLICY, binding.policy)
+        self.assertEqual(policy.POLICY, PolicyRef("mpw-offers-openrouter", 1))
+        declaration = declaration_for(POLICY_MANIFEST, policy.POLICY)
+        self.assertIs(declaration.posture, PolicyPosture.INTERPRETING)
+        self.assertEqual((declaration.discriminator_kinds, declaration.emissions), ((), ()))
+        self.assertEqual(OPENROUTER_ACQUISITION_CONTRACT, "openrouter-models-v1")
+        self.assertEqual(production_policies()[policy.POLICY], policy.interpret_row)
+
+    def test_static_declarations(self):
+        self.assertEqual((policy.SELLER_ID, policy.CHANNEL_ID), ("openrouter", "openrouter.api"))
+        self.assertEqual(policy.PRIMARY_SCOPE, (DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS))
+        self.assertEqual((policy.BILLING_SCOPE_ROOT, policy.BILLING_SCOPE_COMPLETE), ("$.pricing", True))
+        self.assertIs(policy.BILLING_SCOPE_COMPLETE, True)
+        self.assertEqual(policy.CHARGE_POSSIBLE_FIELD_PATHS, ())                 # AM-9 §3
+        self.assertEqual(policy.APPLICABILITY_REQUIREMENTS, ("execution_mode", "service_tier"))
+        self.assertEqual(policy.SUPPORTED_SCENARIOS, ())
+        fields = {field.name for field in dataclasses.fields(Applicability)}
+        self.assertLessEqual(set(policy.APPLICABILITY_REQUIREMENTS), fields)
+
+    def test_no_emitted_field_is_ever_charge_possible(self):
+        rng = random.Random(7)
+        for _ in range(50):
+            pricing = {rng.choice(["request", "image", "discount", "web_search", "x"]):
+                       rng.choice(["0", 0, None, {"a": 1}, [1], True, "free"]) for _ in range(3)}
+            result = one({"id": "m", "pricing": pricing})
+            self.assertEqual({f.field_class for f in result.emitted[0].state.uninterpreted} - {FieldClass.TERMS_POSSIBLE},
+                             set())
+            self.assertEqual(len(result.emitted[0].state.uninterpreted), len(pricing))
+
+
+# ---------------------------------------------------------------------------
+# Through the reducer and the entry points (IS-1, IS-3, IS-4)
+
+class HistoryTests(unittest.TestCase):
+    def test_is1_one_inconsistent_row_does_not_stop_the_others(self):
+        made = changed(fixture_frame(), "Example/Model", input_per_million=Decimal("1.5"))
+        result = reduce(made)
+        (item,) = result.snapshots
+        self.assertEqual(item.outcome, SO.PARTIALLY_INTERPRETED)
+        self.assertEqual([(ref.offering_id, why) for ref, why in item.affected],
+                         [("Example/Model", "openrouter_input_column_mismatch")])
+        self.assertEqual(sorted(by_id(result)), ["example/model", "example/model:extended", "example/model:free",
+                                                 "example/unknown"])
+        self.assertEqual({o.presence for o in result.offers}, {Presence.PRESENT})
+
+    def test_is4_no_fallback_to_an_older_valid_occurrence(self):
+        good = fixture_frame(1)
+        bad = changed(fixture_frame(2), "example/model", conditions={})
+        result = reduce(good, bad)
+        offer = by_id(result)["example/model"]
+        self.assertIs(offer.presence, Presence.LATEST_ROW_INCONSISTENT)
+        self.assertEqual([(o.first_snapshot_id, o.last_snapshot_id, o.close_reason) for o in offer.occurrences],
+                         [(1, 1, CloseReason.UNINTERPRETABLE)])
+        report = interpret_frames({"openrouter": (good, bad)}, now=T0 + 2 * DAY)
+        evaluation = {e.offer_id: e for e in report.evaluations}[offer.offer_id]
+        self.assertEqual((evaluation.status.current, evaluation.status.primary_reason, evaluation.freshness,
+                          evaluation.group_states), (False, NotCurrentReason.LATEST_ROW_INCONSISTENT, None, ()))
+        self.assertEqual(sum(e.status.current for e in report.evaluations), 4)
+
+    def test_is3_total_count_is_checked_before_any_row(self):
+        records = json.loads(FIXTURE.read_text(encoding="utf-8"))["data"]
+        with mock.patch.object(policy, "parse_catalog", side_effect=AssertionError("policy code ran")):
+            mismatch = reduce(frame(1, records, count=4))
+            invalid = reduce(frame(1, records, count=Decimal("5.5")))
+        self.assertEqual([(s.outcome, s.inconsistency_reason) for s in mismatch.snapshots + invalid.snapshots],
+                         [(SO.SNAPSHOT_INCONSISTENT, SnapshotInconsistencyReason.TOTAL_COUNT_MISMATCH),
+                          (SO.SNAPSHOT_INCONSISTENT, SnapshotInconsistencyReason.TOTAL_COUNT_INVALID)])
+        self.assertEqual((mismatch.offers, invalid.offers), ((), ()))
+
+    def test_a_price_change_closes_the_occurrence(self):
+        cheaper = {"id": "m", "pricing": {"prompt": "0.0000005", "completion": "0.000002"}}
+        result = reduce(frame(1, [MODEL]), frame(2, [MODEL]), frame(3, [cheaper]), frame(4, []), frame(5, [cheaper]))
+        (offer,) = result.offers
+        self.assertEqual([(o.first_snapshot_id, o.last_snapshot_id, o.close_reason, o.presence_episode,
+                           amounts(o.state)[IN].value) for o in offer.occurrences],
+                         [(1, 2, CloseReason.CONTENT_CHANGED, 0, Decimal("1")),
+                          (3, 3, CloseReason.ABSENT, 0, Decimal("0.5")), (5, 5, CloseReason.OPEN, 1, Decimal("0.5"))])
+
+    def test_states_that_differ_only_in_number_spelling_are_one_occurrence(self):
+        first = {"id": "m", "pricing": {"prompt": "0.000001", "completion": 0.000002, "request": 0}}
+        second = {"id": "m", "pricing": {"prompt": 1e-6, "completion": "2.0e-6", "request": 0.0}}
+        third = {"id": "m", "pricing": {"prompt": 1e-6, "completion": "2.0e-6", "request": "0"}}
+        (offer,) = reduce(frame(1, [first]), frame(2, [second]), frame(3, [third])).offers
+        self.assertEqual([(o.first_snapshot_id, o.last_snapshot_id) for o in offer.occurrences], [(1, 2), (3, 3)])
+
+    def test_an_unchanged_row_is_not_checked_again(self):
+        frames = (frame(1, [MODEL, {"id": "n"}]), frame(2, [MODEL, {"id": "n", "pricing": {}}]), frame(3, [MODEL]))
+        with mock.patch.object(policy, "parse_catalog", wraps=parser.parse_catalog) as spy:
+            result = reduce(*frames)
+        self.assertEqual(spy.call_count, 3)                                      # m once; n twice
+        self.assertEqual([len(o.occurrences) for o in result.offers], [1, 1])
+
+
+class EntryPointTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.connection = storage.open_database(os.path.join(self.directory.name, "a.sqlite"))
+        self.addCleanup(self.connection.close)
+
+    def write(self, at, records=None):
+        records = json.loads(FIXTURE.read_text(encoding="utf-8"))["data"] if records is None else records
+        made = source(len(records))
+        parsed = parser.parse_catalog(json.dumps({"data": records}), observed_at=at, source=made)
+        self.assertTrue(parsed.accepted)
+        storage.write_snapshot(self.connection, provider="openrouter", started_at=at, completed_at=at, source=made,
+                               observations=parsed.observations)
+
+    def test_pr1_fixture_through_storage(self):
+        self.write(T0)
+        report = read_offers(self.connection, providers=("openrouter",), now=T0 + HOUR)
+        (reduction,) = report.reductions
+        self.assertEqual([(s.outcome, s.policy, [o.outcome for o in s.observations]) for s in reduction.snapshots],
+                         [(SO.INTERPRETED, policy.POLICY, [OO.INTERPRETED, OO.INTERPRETED, OO.PARTIAL, OO.INTERPRETED,
+                                                           OO.PARTIAL])])
+        offers = {o.offer_key.exact_provider_catalog_id: o for o in report.offers}
+        self.assertEqual({name: offer.offer_id for name, offer in offers.items()}, OFFER_IDS)
+        self.assertEqual({name: offer.last_known_occurrence.content_digest for name, offer in offers.items()},
+                         CONTENT_DIGESTS)                                        # storage's Decimals change nothing
+        self.assertEqual(offers["example/model"].model_ref.display_name, known("Example Model"))
+        self.assertEqual([(e.status.current, e.freshness.category.name, e.freshness.state.name,
+                           [s.name for s in e.group_states]) for e in report.evaluations],
+                         [(True, "LIVE_FEED", "FRESH", ["NO_DECLARED_RESTRICTION"])] * 5)
+        self.assertEqual(report.semantic_digest, FIXTURE_SEMANTIC_DIGEST)
+        stale = read_offers(self.connection, providers=("openrouter",), now=T0 + 2 * DAY)
+        self.assertEqual(stale.semantic_digest, report.semantic_digest)
+        self.assertEqual({e.status.primary_reason for e in stale.evaluations}, {NotCurrentReason.STALE})
+
+    def test_storage_and_direct_frames_agree_on_content(self):
+        self.write(T0 + DAY)
+        stored = read_offers(self.connection, providers=("openrouter",), now=T0 + DAY)
+        direct = interpret_frames({"openrouter": (fixture_frame(1),)}, now=T0 + DAY)
+        self.assertEqual([(o.offer_id, o.last_known_occurrence.content_digest, o.presence) for o in stored.offers],
+                         [(o.offer_id, o.last_known_occurrence.content_digest, o.presence) for o in direct.offers])
+
+    def test_history_through_storage(self):
+        self.write(T0, [MODEL, {"id": "gone", "pricing": {"prompt": "0"}}])
+        self.write(T0 + DAY, [dict(MODEL, pricing={"prompt": "0.000001", "completion": "0.000003"})])
+        report = read_offers(self.connection, providers=("openrouter",), now=T0 + DAY)
+        offers = {o.offer_key.exact_provider_catalog_id: o for o in report.offers}
+        self.assertEqual({name: (offer.presence, [o.close_reason for o in offer.occurrences])
+                          for name, offer in offers.items()},
+                         {"m": (Presence.PRESENT, [CloseReason.CONTENT_CHANGED, CloseReason.OPEN]),
+                          "gone": (Presence.ABSENT_FROM_LATEST, [CloseReason.ABSENT])})
+        self.assertEqual({e.offer_id: e.status.current for e in report.evaluations},
+                         {offers["m"].offer_id: True, offers["gone"].offer_id: False})
+
+    def test_an_older_openrouter_snapshot_without_total_count_is_unsupported(self):   # J-5
+        at = T0
+        old = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL, {"acquisition_contract": "openrouter-models-v1"})
+        parsed = parser.parse_catalog(json.dumps({"data": [MODEL]}), observed_at=at, source=old)
+        storage.write_snapshot(self.connection, provider="openrouter", started_at=at, completed_at=at, source=old,
+                               observations=parsed.observations)
+        with mock.patch.object(policy, "parse_catalog", side_effect=AssertionError("policy code ran")):
+            report = read_offers(self.connection, providers=("openrouter",), now=at)
+        self.assertEqual([s.outcome for s in report.reductions[0].snapshots], [SO.UNSUPPORTED_SOURCE])
+        self.assertEqual(report.offers, ())
+
+
 if __name__ == "__main__":
     unittest.main()

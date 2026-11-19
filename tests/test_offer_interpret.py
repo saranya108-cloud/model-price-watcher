@@ -31,6 +31,7 @@ from model_price_watcher.offers.model import (
     SnapshotOutcome, TimeRestriction,
 )
 from model_price_watcher.offers.policies import ci_v2
+from model_price_watcher.offers.policies import openrouter as openrouter_policy
 from model_price_watcher.offers.reduce import MissingPolicyError, PolicyContractError, Reduction, reduce_history
 from model_price_watcher.offers.registry import (
     POLICY_MANIFEST, Manifest, PolicyDeclaration, PolicyPosture, SourceBinding, VariableField, VariableRule,
@@ -146,6 +147,9 @@ class CiV2PolicyTests(unittest.TestCase):
                         "https://api.cheaperinference.com/public/models", "cheaper-inference-public-models-v2",
                         "$", T0 + DAY),
             PolicyRef("mpw-offers-ci-v2", 1), OO.EVIDENCE_ONLY, "numeric_scope_semantics_unestablished", ()))
+        early = dataclasses.replace(frame.observations[0], observed_at=T0 + DAY - HOUR)      # U3d review, item 5
+        started = dataclasses.replace(frame.snapshot, started_at=T0)
+        self.assertEqual(ci_v2.interpret_row(started, early).evidence.observed_at, T0 + DAY - HOUR)
 
     def test_policy_ref_is_the_manifests(self):
         (binding,) = [b for b in POLICY_MANIFEST.bindings if b.binding_id == "ci.public.v2"]
@@ -386,6 +390,7 @@ class EvaluationDigestTests(unittest.TestCase):
             with self.assertRaises(ValueError): function("s" * 64, datetime(2026, 11, 1), items)
             with self.assertRaises(TypeError): function("s" * 64, T0, list(items))
             with self.assertRaises(TypeError): function(None, T0, items)
+            with self.assertRaises(TypeError): function("s" * 64, T0, (items[0].offer_id,))   # U3d review, item 2
 
 
 # ---------------------------------------------------------------------------
@@ -513,11 +518,12 @@ class ProductionEntryPointTests(unittest.TestCase):
     def test_production_policies(self):
         code = production_policies()
         self.assertIs(type(code), dict)
-        self.assertEqual(code, {ci_v2.POLICY: ci_v2.interpret_row})
+        self.assertEqual(code, {ci_v2.POLICY: ci_v2.interpret_row,
+                                openrouter_policy.POLICY: openrouter_policy.interpret_row})
         for ref in code:
             declaration_for(POLICY_MANIFEST, ref)
         code.clear()
-        self.assertEqual(len(production_policies()), 1)                          # a fresh dict each time
+        self.assertEqual(len(production_policies()), 2)                          # a fresh dict each time
 
     def test_interpret_frames_uses_the_production_manifest(self):
         frames = {legacy.STREAM_ID: (ci_frame(1, "a", "b"), ci_frame(2, "a")),
@@ -531,15 +537,26 @@ class ProductionEntryPointTests(unittest.TestCase):
         self.assertEqual([s.outcome for s in other.snapshots], [SO.UNSUPPORTED_SOURCE])
         self.assertEqual((result.offers, result.evaluations), ((), ()))
 
-    def test_policies_without_code_fail_loudly(self):                            # R6, until U4 and U5
+    def test_ci_v1_fails_loudly_until_u5(self):                                  # R6
         at = T0 + DAY
-        source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
-                                {"acquisition_contract": "openrouter-models-v1", "total_count": Decimal("1")})
-        row = ObservationRecord(1, "example/model", at, Decimal("0.1"), None, {}, {"id": "example/model"}, None)
-        frames = {"openrouter": (SnapshotFrame(SnapshotRecord(1, "openrouter", at, at, source), (row,)),)}
-        with self.assertRaises(MissingPolicyError): interpret_frames(frames, now=at)
         v1 = ci_frame(1, "a", source=SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA)))
         with self.assertRaises(MissingPolicyError): interpret_frames({legacy.STREAM_ID: (v1,)}, now=at)
+
+    def test_openrouter_frames_are_interpreted(self):                            # U4
+        at = T0 + DAY
+        source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
+                                {"acquisition_contract": "openrouter-models-v1", "total_count": Decimal("2")})
+        raw = {"id": "example/model", "pricing": {"prompt": "0.0000001"}}
+        rows = (ObservationRecord(1, "example/model", at, Decimal("0.1"), None, {}, raw, None),
+                ObservationRecord(1, "other", at, Decimal("0.1"), None, {}, {"id": "other"}, None))
+        frames = {"openrouter": (SnapshotFrame(SnapshotRecord(1, "openrouter", at, at, source), rows),)}
+        result = interpret_frames(frames, now=at)
+        (item,) = result.reductions[0].snapshots
+        self.assertEqual((item.outcome, item.policy, [o.outcome for o in item.observations]),
+                         (SO.PARTIALLY_INTERPRETED, openrouter_policy.POLICY, [OO.PARTIAL, OO.ROW_INCONSISTENT]))
+        self.assertEqual([(o.offer_key.exact_provider_catalog_id, o.presence) for o in result.offers],
+                         [("example/model", P.PRESENT)])
+        self.assertEqual([e.status.current for e in result.evaluations], [True])
 
 
 # ---------------------------------------------------------------------------
@@ -649,10 +666,14 @@ class ReadOffersTests(unittest.TestCase):
             self.assertEqual(connection.in_transaction, begin)                   # ours rolled back; theirs untouched
         connection.rollback()
 
-    def test_r6_openrouter_history_fails_loudly_until_u4(self):
+    def test_openrouter_history_is_interpreted(self):                            # U4
         connection = self.database()
         self.write_openrouter(connection, T0)
-        with self.assertRaises(MissingPolicyError): read_offers(connection, providers=("openrouter",), now=T0)
+        self.write_ci_v2(connection, T0)
+        result = read_offers(connection, providers=("openrouter", legacy.STREAM_ID), now=T0)
+        self.assertEqual([(r.provider, [s.outcome for s in r.snapshots], len(r.offers)) for r in result.reductions],
+                         [(legacy.STREAM_ID, [SO.EVIDENCE_ONLY], 0), ("openrouter", [SO.INTERPRETED], 5)])
+        self.assertEqual(len(result.evaluations), 5)
         self.assertFalse(connection.in_transaction)
 
     def test_tp7_and_caller_errors(self):

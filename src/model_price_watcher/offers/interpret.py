@@ -31,7 +31,7 @@ from .model import (
     IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, Offer,
     OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
 )
-from .policies import ci_v2
+from .policies import ci_v2, openrouter
 from .registry import POLICY_MANIFEST, Manifest, manifest_digest
 from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
 from .values import EvidenceRef, known
@@ -449,8 +449,8 @@ class InterpretationReport:
 
 
 def production_policies() -> dict:
-    """The policies that have code, as a new dict on every call (T1). CI v2 only, until U4 and U5."""
-    return {ci_v2.POLICY: ci_v2.interpret_row}
+    """The policies that have code, as a new dict on every call (T1). CI v1 arrives in U5."""
+    return {ci_v2.POLICY: ci_v2.interpret_row, openrouter.POLICY: openrouter.interpret_row}
 
 
 def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict, *,
