@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Callable
 
 from model_price_watcher.detection import SnapshotFrame
+from model_price_watcher.models import AdvertisedTokenQuote
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
 
 from .interpret import canonical_frames
@@ -105,19 +107,77 @@ def _check_result(result: object, declaration: PolicyDeclaration, policy: Policy
     return result
 
 
-def interpret_snapshot(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
-                       frame: SnapshotFrame) -> SnapshotInterpretation:
-    """Recognize one snapshot, check it, and run its policy's code on each row (§D.1, AM-14 §3)."""
+# ---------------------------------------------------------------------------
+# Unchanged rows (R14). A row's retained evidence becomes a key of tuples, type
+# objects, ints and strs, so that comparing two keys is exact and never raises.
+
+def _same_as_nothing() -> object:
+    """A key part that equals no other key part: values of other types are never the same."""
+    return object()
+
+
+def _exact(value: object) -> object:
+    kind = type(value)
+    if value is None or kind is str or kind is int or kind is bool:
+        return (kind, value)
+    if kind is Decimal:
+        return (kind, value.as_tuple())               # never compares Decimals, so NaN and sNaN are safe
+    if kind is list:
+        return (kind, tuple(_exact(item) for item in value))
+    if kind is dict:
+        return (kind, frozenset((_exact(key), _exact(item)) for key, item in value.items()))
+    return _same_as_nothing()
+
+
+def _quote_key(quote: object) -> object:
+    if quote is None:
+        return (None,)
+    if type(quote) is not AdvertisedTokenQuote:
+        return _same_as_nothing()
+    basis = quote.basis
+    if not dataclasses.is_dataclass(basis) or isinstance(basis, type):
+        return _same_as_nothing()
+    fields = tuple((field.name, _exact(getattr(basis, field.name))) for field in dataclasses.fields(basis))
+    return (type(quote), type(basis), fields, _exact(quote.input_usd_per_million),
+            _exact(quote.output_usd_per_million))
+
+
+def _retained_key(row: ObservationRecord) -> tuple:
+    """The retained evidence of a row; ``snapshot_id`` and ``observed_at`` are left out."""
+    return (_exact(row.input_per_million), _exact(row.output_per_million), _exact(row.conditions),
+            _exact(row.source_record), _quote_key(row.advertised_quote))
+
+
+def _reused(earlier: NormalizedObservation, row: ObservationRecord) -> NormalizedObservation:
+    """The earlier result with a new evidence ref; its states keep their provenance (R14)."""
+    evidence = dataclasses.replace(earlier.evidence, snapshot_id=row.snapshot_id, observed_at=row.observed_at)
+    return NormalizedObservation(evidence, earlier.policy, earlier.outcome, earlier.reason, earlier.emitted)
+
+
+def interpret_snapshot(manifest: Manifest, policies: dict[PolicyRef, RowPolicy], frame: SnapshotFrame,
+                       memo: dict | None = None) -> SnapshotInterpretation:
+    """Recognize one snapshot, check it, and run its policy's code on each row (§D.1, AM-14 §3).
+
+    ``memo`` is a dict the caller owns and passes again with the next frame of the same
+    provider; a row unchanged from the previous snapshot is then not interpreted again (R14).
+    Its contents are private to this module. ``None`` means no memory.
+    """
     _check_manifest_and_policies(manifest, policies)
-    return _interpret(manifest, policies, _check_frame(frame))
+    if memo is not None and type(memo) is not dict:
+        raise TypeError("memo must be a dict or None")
+    return _interpret(manifest, policies, _check_frame(frame), memo)
 
 
-def _interpret(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
-               frame: SnapshotFrame) -> SnapshotInterpretation:
+def _interpret(manifest: Manifest, policies: dict[PolicyRef, RowPolicy], frame: SnapshotFrame,
+               memo: dict | None) -> SnapshotInterpretation:
     """``interpret_snapshot`` on checked arguments and a frame already in storage order."""
     snapshot, rows = frame.snapshot, frame.observations
     recognition = recognize_source(manifest, provider=snapshot.provider, location=snapshot.source.location,
                                    metadata=snapshot.source.metadata, row_count=len(rows))
+    previous = {}
+    if memo is not None:                     # only the immediately preceding snapshot is remembered
+        previous = dict(memo)
+        memo.clear()
 
     if recognition.outcome is not RecognitionOutcome.RECOGNIZED:              # R16: no policy code runs
         if recognition.outcome is RecognitionOutcome.UNSUPPORTED_SOURCE:
@@ -131,12 +191,26 @@ def _interpret(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
         return SnapshotInterpretation(snapshot.id, policy, outcome, recognition.unsupported_reason,
                                       recognition.inconsistency_reason, observations)
 
-    policy = recognition.binding.policy
+    binding = recognition.binding
+    policy = binding.policy
     if policy not in policies:
         raise MissingPolicyError(f"no policy code for {policy!r}")
     code, declaration = policies[policy], declaration_for(manifest, policy)
-    observations = tuple(_check_result(code(snapshot, row), declaration, policy, _row_ref(snapshot, row))
-                         for row in rows)
+    remembered = {}
+    results = []
+    for row in rows:
+        key = None if memo is None else _retained_key(row)
+        earlier = previous.get(row.offering_id)
+        if earlier is not None and earlier[0] == binding and earlier[1] == key:
+            result = _reused(earlier[2], row)
+        else:
+            result = _check_result(code(snapshot, row), declaration, policy, _row_ref(snapshot, row))
+        results.append(result)
+        if memo is not None:
+            remembered[row.offering_id] = (binding, key, result)
+    observations = tuple(results)
+    if memo is not None:
+        memo.update(remembered)
 
     if declaration.posture is PolicyPosture.EVIDENCE_ONLY:
         outcome = SnapshotOutcome.EVIDENCE_ONLY
@@ -247,10 +321,11 @@ def reduce_history(manifest: Manifest, policies: dict[PolicyRef, RowPolicy], pro
     _check_manifest_and_policies(manifest, policies)
     ordered = canonical_frames(provider, frames)
     snapshots: list[SnapshotInterpretation] = []
+    memo: dict = {}
     tracks: dict[str, _Track] = {}
     previous: SnapshotRecord | None = None
     for frame in ordered:
-        interpretation = _interpret(manifest, policies, frame)
+        interpretation = _interpret(manifest, policies, frame, memo)
         snapshots.append(interpretation)
         barrier = _SNAPSHOT_PRESENCE.get(interpretation.outcome)
         if barrier is not None:                                              # no row of it is read

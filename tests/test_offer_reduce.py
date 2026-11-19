@@ -721,3 +721,104 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(error): reduce_history(MANIFEST, {REF: Fictional()}, "fictional", frames)
         with self.assertRaises(TypeError): reduce_history(MANIFEST, {REF: Fictional()}, 5, (good,))
         with self.assertRaises(TypeError): reduce_history("manifest", {REF: Fictional()}, "fictional", (good,))
+
+
+# ---------------------------------------------------------------------------
+# Unchanged rows (R14)
+
+BASIS = AdvertisedQuoteBasis("fictional", "catalog", "USD", "per_million_tokens", "token", "base", "p", "k1")
+
+
+class UnchangedRowTests(unittest.TestCase):
+    def calls(self, *frames):
+        policy = Fictional()
+        result = run(*frames, policy=policy)
+        return policy.calls, result
+
+    def test_unchanged_rows_are_interpreted_once(self):
+        rows = {"a": "0.10", "b": {"price": "0.20", "tiers": ["flex"], "conditions": {"k": [Decimal("1"), {"x": None}]}}}
+        calls, result = self.calls(*(snap(n, rows) for n in range(1, 6)))
+        self.assertEqual(calls, [(1, "a"), (1, "b")])
+        for offer in result.offers:
+            self.assertEqual(shape(offer), [(0, 0, "OPEN", 1, 5)])
+            self.assertEqual([ref.snapshot_id for ref in offer.occurrences[0].evidence], [1, 2, 3, 4, 5])
+        third = result.snapshots[2].observations[0]
+        self.assertEqual((third.evidence.snapshot_id, third.evidence.observed_at, third.evidence.source_contract),
+                         (3, T0 + 3 * DAY, "fictional-v1"))
+        self.assertIs(third.emitted, result.snapshots[0].observations[0].emitted)
+
+    def test_any_change_in_retained_evidence_is_interpreted_again(self):
+        quote = AdvertisedTokenQuote(BASIS, Decimal("1"), None)
+        variants = [
+            {"price": "0.10"}, {"price": "0.11"}, {"price": None}, {"price": "0.10", "name": "N"},
+            {"price": "0.10", "conditions": {"k": True}}, {"price": "0.10", "conditions": {"k": 1}},
+            {"price": "0.10", "conditions": {"k": Decimal("1")}}, {"price": "0.10", "conditions": {"k": "1"}},
+            {"price": "0.10", "conditions": {"k": None}}, {"price": "0.10", "conditions": {"k": ""}},
+            {"price": "0.10", "conditions": {"k": False}}, {"price": "0.10", "conditions": {"k": 0}},
+            {"price": "0.10", "nested": {"deep": [1, {"x": 1}]}}, {"price": "0.10", "nested": {"deep": [1, {"x": True}]}},
+            {"price": "0.10", "nested": {"deep": [1, {"x": True}, 2]}}, {"price": "0.10", "nested": {}},
+            {"price": "0.10", "nested": []}, {"price": "0.10", "quote": quote},
+            {"price": "0.10", "quote": dataclasses.replace(quote, output_usd_per_million=Decimal("0"))},
+            {"price": "0.10", "quote": AdvertisedTokenQuote(dataclasses.replace(BASIS, conditions_key="k2"),
+                                                            Decimal("1"), None)},
+        ]
+        calls, _ = self.calls(*(snap(n, {"m": spec}) for n, spec in enumerate(variants, 1)))
+        self.assertEqual(calls, [(n, "m") for n in range(1, len(variants) + 1)])
+
+    def test_snapshot_fields_alone_do_not_force_reinterpretation(self):
+        calls, result = self.calls(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10", "n": "0.10"}),   # total_count moves
+                                   snap(3, {"m": "0.10", "n": "0.10"}))
+        self.assertEqual(calls, [(1, "m"), (2, "n")])
+        self.assertEqual(shape(by_catalog_id(result)["m"]), [(0, 0, "OPEN", 1, 3)])
+
+    def test_only_the_previous_snapshot_is_remembered(self):
+        row = {"m": "0.10"}
+        for gap in (snap(2), snap(2, row, extra={"note": "x"}), snap(2, row, count=7),
+                    snap(2, row, contract="fictional-v2")):
+            calls, _ = self.calls(snap(1, row), gap, snap(3, row), snap(4, row))
+            self.assertEqual(calls, [(1, "m"), (3, "m")])
+        calls, result = self.calls(snap(1, row), snap(2, {"m": "0.20"}), snap(3, row))     # HI-1 is three readings
+        self.assertEqual(calls, [(1, "m"), (2, "m"), (3, "m")])
+        third = by_catalog_id(result)["m"].occurrences[2]
+        self.assertEqual(third.state.price_groups[0].components[0].provenance.evidence[0].snapshot_id, 3)
+
+    def test_defective_and_evidence_only_rows_are_remembered_too(self):
+        calls, result = self.calls(*(snap(n, {"a": {"defect": True}, "b": {"no_quote": True}}) for n in (1, 2, 3)))
+        self.assertEqual(calls, [(1, "a"), (1, "b")])
+        self.assertEqual([[(o.outcome, o.reason, o.evidence.snapshot_id) for o in s.observations]
+                          for s in result.snapshots][2],
+                         [(OO.ROW_INCONSISTENT, "fictional_column_mismatch", 3),
+                          (OO.EVIDENCE_ONLY, "fictional_no_quote", 3)])
+
+    def test_reuse_never_changes_the_result(self):
+        chooser = random.Random(11)
+        specs = ["0.10", "0.20", None, {"defect": True}, {"no_quote": True}, {"tiers": ["flex", "priority"]},
+                 {"tiers": ["flex"]}, {"price": "0.10", "conditions": {"k": True}},
+                 {"price": "0.10", "conditions": {"k": 1}}]
+        for _ in range(40):
+            frames = []
+            for n in range(1, 13):
+                rows = {name: chooser.choice(specs) for name in "abcd" if chooser.random() < 0.8}
+                options = chooser.choice([{}, {}, {}, {}, dict(extra={"note": "x"}), dict(count=9),
+                                          dict(contract="fictional-v2")])
+                frames.append(snap(n, rows, **options))
+            policies = {REF: Fictional(), EVIDENCE_REF: evidence_only}
+            alone = tuple(interpret_snapshot(MANIFEST, policies, frame) for frame in frames)   # no memory
+            result = run(*frames)
+            self.assertEqual(rows_of(result.snapshots), rows_of(alone))
+
+    def test_memo_is_the_callers_between_frames(self):
+        policy, memo = Fictional(), {}
+        for n in (1, 2, 3):
+            one(snap(n, {"m": "0.10"}), policy, memo=memo)
+        self.assertEqual(policy.calls, [(1, "m")])
+        one(snap(4, {"m": "0.10"}), policy)                                      # no memo: read again
+        self.assertEqual(policy.calls, [(1, "m"), (4, "m")])
+        with self.assertRaises(TypeError): one(snap(5, {"m": "0.10"}), policy, memo=[])
+
+    def test_comparison_never_raises_on_odd_numbers(self):
+        odd = {"m": {"price": "0.10", "note": [Decimal("sNaN"), Decimal("NaN"), Decimal("-0"), Decimal("Infinity")]}}
+        calls, result = self.calls(snap(1, odd), snap(2, odd))
+        self.assertEqual(calls, [(1, "m")])
+        self.assertEqual(shape(by_catalog_id(result)["m"]), [(0, 0, "OPEN", 1, 2)])
+
