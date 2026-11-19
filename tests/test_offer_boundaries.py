@@ -8,7 +8,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "src" / "model_price_watcher"
 OFFERS = PACKAGE / "offers"
 OFFERS_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py", "temporal.py",
                   "registry.py", "interpret.py", "reduce.py"}
-POLICY_MODULES = {"__init__.py", "ci_v2.py"}
+POLICY_MODULES = {"__init__.py", "ci_v2.py", "openrouter.py"}
 ALLOWED_STDLIB = {"dataclasses", "enum", "decimal", "datetime", "hashlib", "json", "typing", "__future__",
                   "types", "sqlite3"}
 SHIM = "model_price_watcher.providers.cheaper_inference"
@@ -22,6 +22,7 @@ ALLOWED_EXTERNAL = {"registry.py": {("model_price_watcher.acquisition", "OPENROU
                                      ("model_price_watcher.storage", "ObservationRecord"),
                                      ("model_price_watcher.storage", "SnapshotRecord"),
                                      ("model_price_watcher.storage", "get_successful_history")},
+                    "policies/openrouter.py": {("model_price_watcher.providers.openrouter", "parse_catalog")},
                     "reduce.py": {("model_price_watcher.detection", "SnapshotFrame"),
                                   ("model_price_watcher.models", "AdvertisedTokenQuote"),
                                   ("model_price_watcher.storage", "ObservationRecord"),
