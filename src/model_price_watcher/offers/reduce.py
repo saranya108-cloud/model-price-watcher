@@ -96,6 +96,9 @@ def _check_result(result: object, declaration: PolicyDeclaration, policy: Policy
     for emitted in result.emitted:
         require_declared_discriminator(declaration, emitted.key.product_discriminator)   # OI-13
     for emitted in result.emitted:
+        if not emitted.state.price_groups:                                   # T4, U2 decision E12
+            raise PolicyContractError(f"{policy!r} emitted a state with no price group")
+    for emitted in result.emitted:
         for record in _provenance_records(emitted.state):
             if record.policy != policy:
                 raise PolicyContractError(f"provenance in a state built by {policy!r} names {record.policy!r}")
