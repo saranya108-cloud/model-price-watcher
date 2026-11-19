@@ -20,10 +20,13 @@ from model_price_watcher.models import SourceMetadata
 from model_price_watcher.offers import interpret
 from model_price_watcher.offers.canonical import digest, encode_tagged
 from model_price_watcher.offers.identity import build_offer_state, offer_id
+from model_price_watcher.offers.interpret import (
+    evaluate_offer,
+)
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, CommercialRole, CurrentStatus, Dimension,
     DimensionKind, EmittedOffer, FreshnessBasisKind, FreshnessCategory, FreshnessState, NormalizedObservation,
-    NotCurrentReason, ObservationOutcome, OfferKey, Presence, PriceComponent, PriceGroup,
+    NotCurrentReason, ObservationOutcome, OfferEvaluation, OfferKey, Presence, PriceComponent, PriceGroup,
     SnapshotOutcome, TimeRestriction,
 )
 from model_price_watcher.offers.policies import ci_v2
@@ -166,3 +169,88 @@ class PriceGroupRuleTests(unittest.TestCase):
     def test_emitted_state_needs_a_price_group(self):                            # T4
         self.assertEqual(len(reduce(snap(1, {"m": {"ends": [None]}})).offers), 1)
         with self.assertRaises(PolicyContractError): reduce(snap(1, {"m": {"ends": []}}))
+
+
+# ---------------------------------------------------------------------------
+# An offer at ``now`` (F.3, F.4; AM-15 §5–§6)
+
+def only_offer(*frames):
+    (offer,) = reduce(*frames).offers
+    return offer
+
+
+class EvaluationTests(unittest.TestCase):
+    def test_present_and_fresh_is_current(self):
+        offer = only_offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10"}))
+        now = T0 + 2 * DAY + HOUR
+        result = evaluate_offer(offer, now)
+        self.assertEqual(result.freshness, assess_freshness(FreshnessCategory.LIVE_FEED, FreshnessBasisKind.OBSERVED,
+                                                           known(T0 + 2 * DAY), now))      # the latest observation
+        self.assertEqual((result.offer_id, result.presence, result.group_states, result.status),
+                         (offer.offer_id, P.PRESENT, (A.NO_DECLARED_RESTRICTION,), CurrentStatus(True, None, ())))
+
+    def test_tp3_tp6_freshness_runs_from_the_latest_successful_observation(self):
+        one = only_offer(snap(1, {"m": "0.10"}))
+        two = only_offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10"}))
+        deadline = T0 + 2 * DAY
+        self.assertIs(evaluate_offer(one, deadline - US).freshness.state, FreshnessState.FRESH)
+        stale = evaluate_offer(one, deadline)
+        self.assertEqual((stale.freshness.state, stale.freshness.deadline), (FreshnessState.STALE, deadline))
+        self.assertEqual(stale.status, CurrentStatus(False, R.STALE, (R.STALE,)))          # TP-4
+        self.assertEqual(stale.group_states, (A.NO_DECLARED_RESTRICTION,))
+        self.assertEqual(evaluate_offer(one, deadline + 30 * DAY).freshness.deadline, deadline)   # TP-6
+        self.assertEqual(evaluate_offer(two, deadline).freshness.deadline, deadline + DAY)
+        self.assertTrue(evaluate_offer(two, deadline).status.current)
+
+    def test_group_applicability_is_per_group(self):                             # TP-9, TP-10
+        offer = only_offer(snap(1, {"m": {"ends": [end(2), None, end(1)]}}))
+        groups = offer.last_known_occurrence.state.price_groups
+        ends = [g.applicability.time_restriction.end for g in groups]
+        at = T0 + DAY + HOUR
+        result = evaluate_offer(offer, at)
+        expected = tuple(A.NO_DECLARED_RESTRICTION if e is None else
+                         (A.EXPIRED if at >= e.value else A.APPLICABLE) for e in ends)
+        self.assertEqual(result.group_states, expected)
+        self.assertEqual(sorted(s.name for s in result.group_states),
+                         ["APPLICABLE", "EXPIRED", "NO_DECLARED_RESTRICTION"])
+        self.assertTrue(result.status.current)
+        expired = only_offer(snap(1, {"m": {"ends": [end(1), end(2)]}}))
+        late = evaluate_offer(expired, T0 + 3 * DAY)
+        self.assertEqual(late.group_states, (A.EXPIRED, A.EXPIRED))
+        self.assertEqual(late.status, CurrentStatus(False, R.STALE, (R.STALE, R.EXPIRED)))   # both facts kept
+
+    def test_an_offer_that_is_not_present_has_only_its_presence(self):
+        cases = [(snap(2), P.ABSENT_FROM_LATEST), (snap(2, extra={"note": "x"}), P.LATEST_SNAPSHOT_UNSUPPORTED),
+                 (snap(2, count=4), P.LATEST_SNAPSHOT_INCONSISTENT),
+                 (snap(2, {"m": {"defect": True}}), P.LATEST_ROW_INCONSISTENT),
+                 (snap(2, {"m": "0.10"}, contract="fictional-v2"), P.LATEST_EVIDENCE_ONLY)]
+        for latest, presence in cases:
+            offer = only_offer(snap(1, {"m": "0.10"}), latest)
+            result = evaluate_offer(offer, T0 + 2 * DAY)
+            reason = NotCurrentReason[presence.name]
+            self.assertEqual((result.presence, result.freshness, result.group_states, result.status),
+                             (presence, None, (), CurrentStatus(False, reason, (reason,))))   # HI-3, HI-4: no fallback
+
+    def test_caller_errors(self):
+        offer = only_offer(snap(1, {"m": "0.10"}))
+        absent = only_offer(snap(1, {"m": "0.10"}), snap(2))
+        for item in (offer, absent):
+            with self.assertRaises(ValueError): evaluate_offer(item, datetime(2026, 11, 3))
+        with self.assertRaises(TypeError): evaluate_offer(offer.offer_id, T0 + DAY)
+
+    def test_offer_evaluation_rules(self):
+        present = evaluate_offer(only_offer(snap(1, {"m": "0.10"})), T0 + DAY)
+        absent = evaluate_offer(only_offer(snap(1, {"m": "0.10"}), snap(2)), T0 + 2 * DAY)
+        stale = CurrentStatus(False, R.STALE, (R.STALE,))
+        for good, changes in [(present, dict(freshness=None)), (present, dict(group_states=())),
+                              (present, dict(status=stale)), (present, dict(presence=P.ABSENT_FROM_LATEST)),
+                              (absent, dict(freshness=present.freshness)),
+                              (absent, dict(group_states=(A.APPLICABLE,))),
+                              (absent, dict(status=CurrentStatus(True, None, ()))),
+                              (absent, dict(presence=P.LATEST_ROW_INCONSISTENT))]:
+            with self.subTest(changes=repr(changes)[:70]), self.assertRaises(ValueError):
+                dataclasses.replace(good, **changes)
+        for changes in [dict(offer_id=5), dict(presence="PRESENT"), dict(freshness=FreshnessState.FRESH),
+                        dict(group_states=[A.NO_DECLARED_RESTRICTION]), dict(status=True)]:
+            with self.subTest(changes=repr(changes)[:70]), self.assertRaises(TypeError):
+                dataclasses.replace(present, **changes)

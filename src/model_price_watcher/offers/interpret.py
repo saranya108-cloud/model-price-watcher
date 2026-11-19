@@ -17,6 +17,9 @@ from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuot
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
 
 from .canonical import Tagged, canonical_number, canonical_timestamp, encode_tagged
+from .model import FreshnessBasisKind, FreshnessCategory, Offer, OfferEvaluation, Presence
+from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
+from .values import known
 
 _INPUT_PREFIX = "mpw-input-v1"
 _QUOTE_BASIS_FIELDS = ("stream_id", "price_kind", "currency", "unit", "billing_dimension", "tier",
@@ -208,3 +211,23 @@ def input_digest(frames_by_provider: dict[str, tuple[SnapshotFrame, ...]]) -> st
         hasher.update(b"]]]]")
     hasher.update(b"]]")
     return hasher.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# An offer at ``now`` (§F.3, §F.4; AM-15 §5–§6; T2, T3).
+
+def evaluate_offer(offer: Offer, now: datetime) -> OfferEvaluation:
+    """The facts about one offer at ``now``. A PRESENT offer's evidence is live-feed evidence
+    observed at its open occurrence's last observation; an offer that is not PRESENT has only
+    its presence, with no fallback to an earlier state."""
+    _require_type("offer", offer, Offer)
+    require_now(now)
+    if offer.presence is not Presence.PRESENT:
+        return OfferEvaluation(offer.offer_id, offer.presence, None, (), summarize_status(offer.presence, None, ()))
+    occurrence = offer.last_known_occurrence
+    freshness = assess_freshness(FreshnessCategory.LIVE_FEED, FreshnessBasisKind.OBSERVED,
+                                 known(occurrence.last_observed_at), now)
+    group_states = tuple(evaluate_restriction(group.applicability.time_restriction, now)
+                         for group in occurrence.state.price_groups)
+    return OfferEvaluation(offer.offer_id, offer.presence, freshness, group_states,
+                           summarize_status(offer.presence, freshness.state, group_states))

@@ -758,3 +758,35 @@ class Offer:
     @property
     def last_known_occurrence(self) -> StateOccurrence:
         return self.occurrences[-1]
+
+
+# --- Gate 1b U3d: an offer's facts at ``now`` (F.3, F.4, AM-15 §5–§6) ---
+
+
+@dataclass(frozen=True)
+class OfferEvaluation:
+    """The separate facts about one offer at ``now`` and their summary. A PRESENT offer has a
+    freshness assessment and one state per price group; any other offer has neither (T3)."""
+
+    offer_id: str
+    presence: Presence
+    freshness: FreshnessAssessment | None
+    group_states: tuple[ApplicabilityState, ...]
+    status: CurrentStatus
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_type("presence", self.presence, Presence)
+        _require_optional_type("freshness", self.freshness, FreshnessAssessment)
+        _require_tuple_of("group_states", self.group_states, ApplicabilityState)
+        _require_type("status", self.status, CurrentStatus)
+        from .temporal import summarize_status
+
+        if self.presence is Presence.PRESENT:
+            if self.freshness is None or not self.group_states:
+                raise ValueError("a PRESENT offer has a freshness assessment and at least one group state")
+        elif self.freshness is not None or self.group_states:
+            raise ValueError("an offer that is not PRESENT has no freshness assessment and no group states")
+        freshness = None if self.freshness is None else self.freshness.state
+        if self.status != summarize_status(self.presence, freshness, self.group_states):
+            raise ValueError("status must summarize presence, freshness and group states")
