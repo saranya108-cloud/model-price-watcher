@@ -16,12 +16,18 @@ from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
 
-from .canonical import Tagged, canonical_number, canonical_timestamp, encode_tagged
-from .model import FreshnessBasisKind, FreshnessCategory, Offer, OfferEvaluation, Presence
+from .canonical import Tagged, canonical_number, canonical_timestamp, digest, encode_tagged, tag
+from .identity import content_tree, identity_tree
+from .model import (
+    IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, Offer,
+    OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
+)
 from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
-from .values import known
+from .values import EvidenceRef, known
 
 _INPUT_PREFIX = "mpw-input-v1"
+_SEMANTIC_PREFIX = "mpw-semantic-v1"
+_EVALUATION_PREFIX = "mpw-evaluation-v1"
 _QUOTE_BASIS_FIELDS = ("stream_id", "price_kind", "currency", "unit", "billing_dimension", "tier",
                        "interpretation_policy", "conditions_key")
 
@@ -231,3 +237,151 @@ def evaluate_offer(offer: Offer, now: datetime) -> OfferEvaluation:
                          for group in occurrence.state.price_groups)
     return OfferEvaluation(offer.offer_id, offer.presence, freshness, group_states,
                            summarize_status(offer.presence, freshness.state, group_states))
+
+
+# ---------------------------------------------------------------------------
+# Result fingerprints (AM-8 §4–§5; T5–T9). ``semantic_tree`` and ``evaluation_tree``
+# are the definitions; ``semantic_digest`` hashes the same text one snapshot or one
+# offer at a time (T8).
+
+def _number(value: int) -> Tagged:
+    return ("d", canonical_number(value))
+
+
+def _time(value: datetime) -> Tagged:
+    return ("t", canonical_timestamp(value))
+
+
+def _member(member) -> Tagged:
+    return ("e", member.name)
+
+
+def _optional_member(member) -> Tagged:
+    return ("n",) if member is None else ("e", member.name)
+
+
+def _ref_tree(ref: EvidenceRef) -> Tagged:
+    contract = ("n",) if ref.source_contract is None else ("s", ref.source_contract)
+    return ("a", (_member(ref.kind), _number(ref.snapshot_id), ("s", ref.offering_id), ("s", ref.snapshot_provider),
+                  ("s", ref.source_location), contract, ("s", ref.field_path), _time(ref.observed_at)))
+
+
+def _interpretation_tree(item: SnapshotInterpretation) -> Tagged:
+    """A snapshot's policy, outcome, reason and affected rows; not every observation (T6)."""
+    policy = ("n",) if item.policy is None else ("a", (("s", item.policy.policy_id), _number(item.policy.version)))
+    reason = item.unsupported_reason if item.unsupported_reason is not None else item.inconsistency_reason
+    affected = tuple(("a", (_ref_tree(ref), ("s", why))) for ref, why in item.affected)
+    return ("a", (_number(item.snapshot_id), policy, _member(item.outcome), _optional_member(reason),
+                  ("a", affected)))
+
+
+def _occurrence_tree(occurrence: StateOccurrence) -> Tagged:
+    """An occurrence with its content and supporting evidence refs; provenance stays out (T7)."""
+    state = occurrence.state
+    content = content_tree(price_groups=state.price_groups, conditions=state.conditions,
+                           eligibility=state.eligibility, usage_limits=state.usage_limits,
+                           program_references=state.program_references, uninterpreted=state.uninterpreted)
+    return ("a", (
+        _number(occurrence.occurrence_index), content, ("s", occurrence.content_digest),
+        _number(occurrence.first_snapshot_id), _time(occurrence.first_observed_at),
+        _number(occurrence.last_snapshot_id), _time(occurrence.last_observed_at),
+        _number(occurrence.presence_episode), _member(occurrence.close_reason),
+        ("a", tuple(_ref_tree(ref) for ref in occurrence.evidence)),
+    ))
+
+
+def _offer_tree(offer: Offer) -> Tagged:
+    model = offer.model_ref
+    model_tree = ("a", (("s", model.seller_id), ("s", model.commercial_channel_id),
+                        ("s", model.exact_provider_catalog_id), tag(model.display_name)))
+    return ("a", (identity_tree(offer.offer_key), ("s", offer.offer_id), model_tree, _member(offer.presence),
+                  ("a", tuple(_occurrence_tree(occurrence) for occurrence in offer.occurrences))))
+
+
+def _check_semantic_arguments(manifest_fingerprint: object, input_fingerprint: object, reductions: object) -> None:
+    from .reduce import Reduction                                            # T15
+
+    _require_type("manifest_fingerprint", manifest_fingerprint, str)
+    _require_type("input_fingerprint", input_fingerprint, str)
+    _require_type("reductions", reductions, tuple)
+    for reduction in reductions:
+        _require_type("reduction", reduction, Reduction)
+    names = [reduction.provider for reduction in reductions]
+    if any(later <= earlier for earlier, later in zip(names, names[1:])):
+        raise ValueError("reductions must be in strictly increasing provider order")
+
+
+def semantic_tree(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple) -> Tagged:
+    """The definition of the semantic fingerprint as one tagged tree. For tests and small inputs."""
+    _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
+    return ("a", (("s", IDENTITY_SCHEME), ("s", manifest_fingerprint), ("s", input_fingerprint), ("a", tuple(
+        ("a", (("s", reduction.provider),
+               ("a", tuple(_interpretation_tree(item) for item in reduction.snapshots)),
+               ("a", tuple(_offer_tree(offer) for offer in reduction.offers))))
+        for reduction in reductions))))
+
+
+def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple) -> str:
+    """``digest("mpw-semantic-v1", semantic_tree(...))``, hashed one snapshot or one offer at a time.
+
+    The framing text below is exactly what ``encode_tagged`` writes for the arrays
+    of ``semantic_tree``: ``["a",[`` items joined by commas ``]]``.
+    """
+    _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
+
+    def encoded(tree: Tagged) -> bytes:
+        return encode_tagged(tree).encode("utf-8")
+
+    hasher = hashlib.sha256((_SEMANTIC_PREFIX + "\n").encode("utf-8"))
+    hasher.update(b'["a",[' + encoded(("s", IDENTITY_SCHEME)) + b"," + encoded(("s", manifest_fingerprint))
+                  + b"," + encoded(("s", input_fingerprint)) + b',["a",[')
+    for reduction_index, reduction in enumerate(reductions):
+        if reduction_index:
+            hasher.update(b",")
+        hasher.update(b'["a",[' + encoded(("s", reduction.provider)) + b',["a",[')
+        for index, item in enumerate(reduction.snapshots):
+            if index:
+                hasher.update(b",")
+            hasher.update(encoded(_interpretation_tree(item)))
+        hasher.update(b']],["a",[')
+        for index, offer in enumerate(reduction.offers):
+            if index:
+                hasher.update(b",")
+            hasher.update(encoded(_offer_tree(offer)))
+        hasher.update(b"]]]]")
+    hasher.update(b"]]]]")
+    return hasher.hexdigest()
+
+
+def _freshness_tree(freshness: FreshnessAssessment | None) -> Tagged:
+    if freshness is None:
+        return ("n",)
+    deadline = ("n",) if freshness.deadline is None else _time(freshness.deadline)
+    return ("a", (_member(freshness.category), _member(freshness.basis_kind), tag(freshness.basis_time), deadline,
+                  _optional_member(freshness.cap_source), _member(freshness.state)))
+
+
+def _status_tree(status: CurrentStatus) -> Tagged:
+    return ("a", (("b", status.current), _optional_member(status.primary_reason),
+                  ("a", tuple(_member(reason) for reason in status.all_reasons))))
+
+
+def evaluation_tree(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple) -> Tagged:
+    """The definition of the evaluation fingerprint: the semantic digest, ``now`` and each
+    offer's facts at ``now`` (T9)."""
+    _require_type("semantic_fingerprint", semantic_fingerprint, str)
+    _require_type("evaluations", evaluations, tuple)
+    for evaluation in evaluations:
+        _require_type("evaluation", evaluation, OfferEvaluation)
+    ids = [evaluation.offer_id for evaluation in evaluations]
+    if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
+        raise ValueError("evaluations must be in strictly increasing offer_id order")
+    return ("a", (("s", semantic_fingerprint), _time(evaluated_at), ("a", tuple(
+        ("a", (("s", evaluation.offer_id), _freshness_tree(evaluation.freshness),
+               ("a", tuple(_member(state) for state in evaluation.group_states)), _status_tree(evaluation.status)))
+        for evaluation in evaluations))))
+
+
+def evaluation_digest(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple) -> str:
+    """``digest("mpw-evaluation-v1", evaluation_tree(...))``. Small, so not streamed."""
+    return digest(_EVALUATION_PREFIX, evaluation_tree(semantic_fingerprint, evaluated_at, evaluations))

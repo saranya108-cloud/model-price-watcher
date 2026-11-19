@@ -21,7 +21,7 @@ from model_price_watcher.offers import interpret
 from model_price_watcher.offers.canonical import digest, encode_tagged
 from model_price_watcher.offers.identity import build_offer_state, offer_id
 from model_price_watcher.offers.interpret import (
-    evaluate_offer,
+    evaluate_offer, evaluation_digest, evaluation_tree, semantic_digest, semantic_tree,
 )
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, CommercialRole, CurrentStatus, Dimension,
@@ -254,3 +254,134 @@ class EvaluationTests(unittest.TestCase):
                         dict(group_states=[A.NO_DECLARED_RESTRICTION]), dict(status=True)]:
             with self.subTest(changes=repr(changes)[:70]), self.assertRaises(TypeError):
                 dataclasses.replace(present, **changes)
+
+
+# ---------------------------------------------------------------------------
+# semantic_digest and evaluation_digest (AM-8 §4–§5)
+
+M_FP, I_FP = "m" * 64, "i" * 64
+
+
+def rich():
+    """Two providers: a changing offer, a defective row, an evidence-only snapshot and an unsupported one."""
+    first = reduce(snap(1, {"a": "0.10", "b": {"price": "0.20", "name": "B"}}),
+                   snap(2, {"a": "0.30", "b": {"defect": True}}),
+                   snap(3, {"a": "0.30"}, contract="fictional-v2"), snap(4, extra={"note": "x"}))
+    second = reduce(snap(7, {"z": {"ends": [end(9)]}}, provider="other"), provider="other")
+    return (first, second)
+
+
+TINY_TEXT = (
+    '["a",[["s","mpw-offer-identity-v1"],["s","' + M_FP + '"],["s","' + I_FP + '"],'
+    '["a",[["a",[["s","fictional"],["a",[["a",[["d","1e0"],["a",[["s","mpw-offers-fictional"],["d","1e0"]]],'
+    '["e","PARTIALLY_INTERPRETED"],["n"],["a",[["a",[["a",[["e","FEED_OBSERVATION"],["d","1e0"],["s","a"],'
+    '["s","fictional"],["s","https://fictional.example/models"],["s","fictional-v1"],["s","$"],'
+    '["t","2026-11-02T12:00:00.000000Z"]]],["s","fictional_column_mismatch"]]]]]]]]],["a",[]]]]]]]]')
+TINY_DIGEST = "62315aaddf268144db2639f7c000650b690571ccf1f4616457051cbcc119ac09"
+RICH_DIGEST = "555708253e969a0c750336aa3b75010bde572f240f3c2a8b04e9d5c41aa8c744"
+RICH_EVALUATION_DIGEST = "6a80a9d212a094ab9564f95d61696dae21468c26f2c50f39ae4518f282309eae"
+EMPTY_EVALUATION_TEXT = '["a",[["s","' + "s" * 64 + '"],["t","2026-11-01T12:00:00.000000Z"],["a",[]]]]'
+
+
+class SemanticDigestTests(unittest.TestCase):
+    def test_golden_text_of_one_snapshot_without_offers(self):
+        tiny = (reduce(snap(1, {"a": {"defect": True}})),)
+        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, tiny)), TINY_TEXT)
+        self.assertEqual(semantic_digest(M_FP, I_FP, tiny), TINY_DIGEST)
+
+    def test_golden_digest(self):
+        self.assertEqual(semantic_digest(M_FP, I_FP, rich()), RICH_DIGEST)
+
+    def test_no_providers_and_empty_history(self):
+        head = '["a",[["s","mpw-offer-identity-v1"],["s","' + M_FP + '"],["s","' + I_FP + '"],'
+        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, ())), head + '["a",[]]]]')
+        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, (reduce(),))),
+                         head + '["a",[["a",[["s","fictional"],["a",[]],["a",[]]]]]]]]')
+        self.assertNotEqual(semantic_digest(M_FP, I_FP, ()), semantic_digest(M_FP, I_FP, (reduce(),)))
+
+    def test_streamed_digest_equals_the_tree_definition(self):
+        for reductions in (rich(), (), (reduce(),), (reduce(), reduce(provider="other")), rich()[:1], rich()[1:]):
+            self.assertEqual(semantic_digest(M_FP, I_FP, reductions),
+                             digest("mpw-semantic-v1", semantic_tree(M_FP, I_FP, reductions)))
+
+    def test_digest_does_not_build_the_whole_tree(self):
+        with mock.patch.object(interpret, "semantic_tree", side_effect=AssertionError("whole tree built")):
+            self.assertEqual(interpret.semantic_digest(M_FP, I_FP, rich()), RICH_DIGEST)
+
+    def test_every_time_independent_fact_is_covered(self):
+        base = [snap(1, {"a": "0.10", "b": "0.20"}), snap(2, {"a": "0.30", "b": {"price": "0.20", "name": "B"}})]
+        variants = {
+            "base": base,
+            "price": [base[0], snap(2, {"a": "0.31", "b": "0.20"})],
+            "display name": [base[0], snap(2, {"a": "0.30", "b": {"price": "0.20", "name": "C"}})],
+            "unchanged, so one occurrence": [base[0], snap(2, {"a": "0.10", "b": "0.20"})],
+            "observed later": [base[0], snap(2, {"a": "0.30", "b": "0.20"}, at=T0 + 2 * DAY + HOUR)],
+            "defective row": [base[0], snap(2, {"a": "0.30", "b": {"defect": True, "name": "B"}})],
+            "row absent": [base[0], snap(2, {"a": "0.30"})],
+            "unsupported": [base[0], snap(2, {"a": "0.30", "b": "0.20"}, extra={"note": "x"})],
+            "inconsistent": [base[0], snap(2, {"a": "0.30", "b": "0.20"}, count=5)],
+            "evidence only": [base[0], snap(2, {"a": "0.30", "b": "0.20"}, contract="fictional-v2")],
+            "empty snapshot appended": base + [snap(3)],
+            "time restriction": [base[0], snap(2, {"a": {"price": "0.30", "ends": [end(9)]}, "b": "0.20"})],
+        }
+        digests = {name: semantic_digest(M_FP, I_FP, (reduce(*frames),)) for name, frames in variants.items()}
+        self.assertEqual(len(set(digests.values())), len(variants), digests)
+        one = (reduce(*base),)
+        others = {semantic_digest("x" * 64, I_FP, one), semantic_digest(M_FP, "x" * 64, one),
+                  semantic_digest(M_FP, I_FP, one + (reduce(provider="other"),)),
+                  semantic_digest(M_FP, I_FP, (reduce(*[dataclasses.replace(f, snapshot=dataclasses.replace(
+                      f.snapshot, provider="other")) for f in base], provider="other"),))}
+        self.assertEqual(len(others | {digests["base"]}), 5)
+
+    def test_reason_of_a_snapshot_and_of_a_row_are_covered(self):
+        mismatch = (reduce(snap(1, {"a": "0.10"}, count=5)),)
+        invalid = (reduce(snap(1, {"a": "0.10"}, count=True)),)
+        self.assertNotEqual(semantic_digest(M_FP, I_FP, mismatch), semantic_digest(M_FP, I_FP, invalid))
+
+        def renamed(snapshot, row):
+            result = fictional(snapshot, row)
+            return dataclasses.replace(result, reason="another_reason") if result.reason else result
+        frames = (snap(1, {"a": {"defect": True}}),)
+        other = (reduce_history(MANIFEST, {REF: renamed, EVIDENCE_REF: evidence_only}, "fictional", frames),)
+        self.assertNotEqual(semantic_digest(M_FP, I_FP, (reduce(*frames),)), semantic_digest(M_FP, I_FP, other))
+
+    def test_caller_errors(self):
+        first, second = rich()
+        for function in (semantic_digest, semantic_tree):
+            with self.assertRaises(ValueError): function(M_FP, I_FP, (second, first))       # provider order
+            with self.assertRaises(ValueError): function(M_FP, I_FP, (first, first))
+            with self.assertRaises(TypeError): function(M_FP, I_FP, [first])
+            with self.assertRaises(TypeError): function(M_FP, I_FP, (first.offers,))
+            with self.assertRaises(TypeError): function(None, I_FP, (first,))
+            with self.assertRaises(TypeError): function(M_FP, 5, (first,))
+
+
+class EvaluationDigestTests(unittest.TestCase):
+    def evaluations(self, now):
+        offers = sorted((o for r in rich() for o in r.offers), key=lambda o: o.offer_id)
+        return tuple(evaluate_offer(offer, now) for offer in offers)
+
+    def test_golden(self):
+        self.assertEqual(encode_tagged(evaluation_tree("s" * 64, T0, ())), EMPTY_EVALUATION_TEXT)
+        self.assertEqual(evaluation_digest("s" * 64, T0 + 8 * DAY, self.evaluations(T0 + 8 * DAY)),
+                         RICH_EVALUATION_DIGEST)
+        self.assertEqual(evaluation_digest("s" * 64, T0, ()),
+                         digest("mpw-evaluation-v1", evaluation_tree("s" * 64, T0, ())))
+
+    def test_every_now_dependent_fact_is_covered(self):
+        times = [T0 + 7 * DAY, T0 + 8 * DAY - US, T0 + 8 * DAY, T0 + 9 * DAY - US, T0 + 9 * DAY]
+        self.assertEqual(len({evaluation_digest("s" * 64, T0, self.evaluations(now)) for now in times}), 3)
+        self.assertEqual(len({evaluation_digest("s" * 64, now, self.evaluations(times[0])) for now in times}), 5)
+        self.assertNotEqual(evaluation_digest("s" * 64, T0, ()), evaluation_digest("t" * 64, T0, ()))
+        self.assertEqual(evaluation_digest("s" * 64, T0, ()),
+                         evaluation_digest("s" * 64, T0.astimezone(timezone(timedelta(hours=-8))), ()))
+
+    def test_caller_errors(self):
+        items = self.evaluations(T0 + 8 * DAY)
+        self.assertGreater(len(items), 1)
+        for function in (evaluation_digest, evaluation_tree):
+            with self.assertRaises(ValueError): function("s" * 64, T0, tuple(reversed(items)))
+            with self.assertRaises(ValueError): function("s" * 64, T0, (items[0], items[0]))
+            with self.assertRaises(ValueError): function("s" * 64, datetime(2026, 11, 1), items)
+            with self.assertRaises(TypeError): function("s" * 64, T0, list(items))
+            with self.assertRaises(TypeError): function(None, T0, items)
