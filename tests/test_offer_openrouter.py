@@ -172,5 +172,292 @@ class SameJsonTests(unittest.TestCase):
             self.assertTrue(policy.same_json(Decimal("1.00010"), Decimal("1.0001")))
 
 
+# ---------------------------------------------------------------------------
+# Row consistency (AM-11)
+
+class RowConsistencyTests(unittest.TestCase):
+    def assert_inconsistent(self, result, reason):
+        self.assertEqual((result.outcome, result.reason, result.emitted, result.policy),
+                         (OO.ROW_INCONSISTENT, reason, (), policy.POLICY))
+
+    def test_a_row_as_the_parser_wrote_it_is_consistent(self):
+        for row in fixture_frame().observations:
+            self.assertIsNone(policy.inconsistency(fixture_frame().snapshot, row), row.offering_id)
+
+    def test_is1_each_column_is_compared(self):
+        self.assert_inconsistent(one(MODEL, input_per_million=Decimal("1.1")), "openrouter_input_column_mismatch")
+        self.assert_inconsistent(one(MODEL, input_per_million=None), "openrouter_input_column_mismatch")
+        self.assert_inconsistent(one(MODEL, output_per_million=Decimal("3")), "openrouter_output_column_mismatch")
+        self.assert_inconsistent(one(MODEL, output_per_million=None), "openrouter_output_column_mismatch")
+        self.assert_inconsistent(one({"id": "m", "pricing": {"prompt": None}}, input_per_million=Decimal("0")),
+                                 "openrouter_input_column_mismatch")          # None equals only None
+        self.assert_inconsistent(one({"id": "m"}, output_per_million=Decimal("0")),
+                                 "openrouter_output_column_mismatch")
+        self.assert_inconsistent(one(MODEL, input_per_million=Decimal("1.1"), output_per_million=Decimal("3")),
+                                 "openrouter_input_column_mismatch")          # the first disagreement is reported
+        self.assertEqual(one(MODEL, input_per_million=Decimal("1.000"), output_per_million=2).outcome,
+                         OO.INTERPRETED)                                       # by Decimal value
+
+    def test_the_raw_id_must_be_the_rows(self):
+        self.assert_inconsistent(one(MODEL, offering_id="M"), "openrouter_offering_id_mismatch")
+        self.assert_inconsistent(one(MODEL, offering_id="m:free"), "openrouter_offering_id_mismatch")
+
+    def test_unsupported_pricing_is_compared_by_category(self):
+        record = {"id": "m", "pricing": {"prompt": "0", "request": "0.01", "tiers": [1, {"a": None}], "flag": True}}
+        self.assertEqual(one(record).outcome, OO.PARTIAL)
+        good = {"request": "0.01", "tiers": [1, {"a": None}], "flag": True}
+        self.assertEqual(one(record, conditions=dict(good, tiers=[Decimal("1.0"), {"a": None}])).outcome, OO.PARTIAL)
+        for bad in (dict(good, request=Decimal("0.01")),                       # IS-13: a number for a string
+                    dict(good, flag=1), dict(good, tiers=[{"a": None}, 1]), dict(good, tiers=[1, {"a": 0}]),
+                    {"request": "0.01", "tiers": [1, {"a": None}]}, dict(good, extra=None), {},
+                    dict(good, prompt="0")):
+            self.assert_inconsistent(one(record, conditions=bad), "openrouter_unsupported_pricing_mismatch")
+
+    def test_is12_a_retained_decimal_zero_equals_the_parsers_int_zero(self):
+        record = {"id": "m", "pricing": {"prompt": 0, "completion": 0, "request": 0}}
+        row = frame(1, [record]).observations[0]
+        self.assertIs(type(row.source_record["pricing"]["request"]), int)
+        stored = {"id": "m", "pricing": {"prompt": Decimal("0"), "completion": Decimal("0"), "request": Decimal("0")}}
+        result = one(record, source_record=stored, conditions={"request": Decimal("0")})
+        self.assertEqual(result.outcome, OO.INTERPRETED)
+        self.assertEqual(result, one(record, source_record=stored, conditions={"request": 0}))
+        self.assertEqual(result.emitted[0].state.content_digest, one(record).emitted[0].state.content_digest)
+
+    def test_a_raw_record_the_parser_rejects(self):
+        for raw in ({"id": "m", "pricing": []}, {"id": "m", "pricing": "free"}, {"id": ""}, {"id": 5}, {}):
+            self.assert_inconsistent(one(MODEL, source_record=raw, input_per_million=None, output_per_million=None),
+                                     "openrouter_rederivation_rejected")
+
+    def test_an_advertised_quote_is_never_expected(self):
+        basis = AdvertisedQuoteBasis("s", "list", "USD", "1M tokens", "base", None, "p", "k")
+        quote = AdvertisedTokenQuote(basis, Decimal("1"), Decimal("2"))
+        self.assert_inconsistent(one(MODEL, advertised_quote=quote), "openrouter_unexpected_advertised_quote")
+
+    def test_is2_a_malformed_raw_value_stored_as_none_is_consistent(self):
+        for raw, text in (("not-money", '"not-money"'), ("-1", '"-1"'), (-1, "-1e0"), ("NaN", '"NaN"'), (True, "true"),
+                          ([1], "[1e0]"), ({"usd": "1"}, '{"usd":"1"}'), ("", '""'),
+                          ("1e999999999999999999", '"1e999999999999999999"')):
+            result = one({"id": "m", "pricing": {"prompt": raw, "completion": "0.000002"}})
+            self.assertEqual(result.outcome, OO.PARTIAL, raw)
+            self.assertEqual(amounts(result.emitted[0]), {IN: malformed(text), OUT: known(Decimal("2"))}, raw)
+
+    def test_is8_the_one_row_text_is_never_compared_with_total_count(self):
+        records = [dict(MODEL, id=name) for name in ("a", "b", "c")]
+        made = frame(1, records)
+        self.assertEqual(made.snapshot.source.metadata["total_count"], 3)
+        seen = []
+        real = parser.parse_catalog
+
+        def recording(text, *, observed_at, source):
+            seen.append((text, observed_at, source))
+            return real(text, observed_at=observed_at, source=source)
+        with mock.patch.object(policy, "parse_catalog", recording):
+            result = reduce(made)
+        self.assertEqual([s.outcome for s in result.snapshots], [SO.INTERPRETED])
+        self.assertEqual([text for text, _, _ in seen],
+                         ['{"data":[{"id":"%s","pricing":{"completion":"0.000002","prompt":"0.000001"}}]}' % name
+                          for name in ("a", "b", "c")])
+        self.assertEqual([(at, src) for _, at, src in seen], [(T0 + DAY, made.snapshot.source)] * 3)   # AM-11 §2
+
+    def test_the_parser_is_given_the_rows_own_observation_time(self):
+        made = frame(1, [MODEL], observed_at=T0 + DAY - HOUR)
+        with mock.patch.object(policy, "parse_catalog", wraps=parser.parse_catalog) as spy:
+            policy.interpret_row(made.snapshot, made.observations[0])
+        spy.assert_called_once()
+        self.assertEqual(spy.call_args.kwargs, {"observed_at": T0 + DAY - HOUR, "source": made.snapshot.source})
+
+    def test_unexpected_errors_propagate(self):
+        with self.assertRaises(TypeError): one(MODEL, source_record={"id": "m", "extra": {1, 2}})
+        with self.assertRaises(TypeError): one(MODEL, source_record={"id": "m", "extra": 1.5})
+        with mock.patch.object(policy, "parse_catalog", side_effect=LookupError("parser bug")):
+            with self.assertRaises(LookupError): one(MODEL)
+
+    def test_ambient_decimal_context_does_not_matter(self):
+        made = fixture_frame()
+        expected = [policy.interpret_row(made.snapshot, row) for row in made.observations]
+        with localcontext() as context:
+            context.prec = 2
+            self.assertEqual([policy.interpret_row(made.snapshot, row) for row in made.observations], expected)
+
+
+# ---------------------------------------------------------------------------
+# Projection (G.1; PR-1 policy-level parts)
+
+def value_text(state, value='["n"]'):
+    return ('["r","Value",[["state",["e","%s"]],["value",%s],["raw",["n"]],["pointer",["n"]],["field_class",["n"]],'
+            '["reason",["n"]]]]' % (state, value))
+
+
+def component_text(dimension, amount):
+    unit = value_text("KNOWN", '["r","BillingUnit",[["kind",["s","token"]],["quantity",["d","1e6"]]]]')
+    return ('["a",[["r","Dimension",[["kind",["e","%s"]],["other",["n"]]]],["e","LIST"],%s,%s,%s]]'
+            % (dimension, amount, value_text("KNOWN", '["s","USD"]'), unit))
+
+
+APPLICABILITY_TEXT = '["r","Applicability",[' + ",".join(
+    '["%s",%s]' % (name, value_text("NOT_REPRESENTED")) for name in (
+        "execution_mode", "service_tier", "pricing_variant", "context_band", "region", "data_retention")) + (
+    ',["time_restriction",["r","TimeRestriction",[["kind",["e","NO_DECLARED_RESTRICTION"]],["start",["n"]],'
+    '["end",["n"]],["raw_text",["n"]],["pointer",["n"]],["reason",["n"]]]]]]]')
+EXTENDED_CONTENT = ('["a",[["a",[["a",[' + APPLICABILITY_TEXT + ',["a",['
+                    + component_text("INPUT_TOKENS", value_text("NULL")) + ","
+                    + component_text("OUTPUT_TOKENS", value_text("MISSING"))
+                    + ']]]]]],["a",[]],["a",[]],["a",[]],["a",[]],["a",[]]]]')
+OFFER_IDS = {
+    "example/model": "mpwo1:d39c1d59972b0555f06bca2585ef24a5b1f55e1438ba57929d46483fca9fce30",
+    "example/model:free": "mpwo1:99033b265b29aed9d74c1f825a7fb9b9807bfa491ef2b25337697077e86fa637",
+    "example/model:extended": "mpwo1:58c51ab9bb5850f95e4b94d78de18d0999b3844c81afd490d9c97b8be04f6a58",
+    "Example/Model": "mpwo1:d26665bcb74516471d82087386d4809b59b2d31c0396337e58993597057c3c6f",
+    "example/unknown": "mpwo1:87328a0b40e6779ff41c3fd85df2838504b8d757e899069c1c8a1c3b22e4d6a9"}
+CONTENT_DIGESTS = {
+    "example/model": "cd6ecb4904d6cac18843841b6aa3320f5dfadf2d26017784c131df40f43fc49b",
+    "example/model:free": "f6ee0d817cf5be1bfa7585129492dd30682fec6e797a25f34760e6daf9521ecd",
+    "example/model:extended": "825569e126a3ccc65b0c6ce90242b04d8d23302b349608066d3ab77c6e7ed379",
+    "Example/Model": "b64bd3a3ab61d0bf69a135cb47e67d676db5a06937f49574a890078c24b027b4",
+    "example/unknown": "d7dcf7a0f6ea566d93bda8440567bacef5953338b2a52fd829fc0a788e6c119e"}
+FIXTURE_SEMANTIC_DIGEST = "154673811b25bcde341ff5fcceada34a5ae4a7a0dab388c87edeba0bf5e8ac2b"
+
+
+class ProjectionTests(unittest.TestCase):
+    def setUp(self):
+        self.frame = fixture_frame()
+        self.results = {row.offering_id: policy.interpret_row(self.frame.snapshot, row)
+                        for row in self.frame.observations}
+
+    def test_pr1_outcomes_and_amount_states(self):
+        self.assertEqual({name: result.outcome for name, result in self.results.items()},
+                         {"example/model": OO.INTERPRETED, "example/model:free": OO.INTERPRETED,
+                          "example/model:extended": OO.PARTIAL, "Example/Model": OO.INTERPRETED,
+                          "example/unknown": OO.PARTIAL})
+        got = {name: amounts(result.emitted[0]) for name, result in self.results.items()}
+        self.assertEqual(got, {
+            "example/model": {IN: known(Decimal("1.2345678901234567890123456789")), OUT: known(Decimal("4.5"))},
+            "example/model:free": {IN: known(Decimal("0")), OUT: known(Decimal("0"))},
+            "example/model:extended": {IN: null(), OUT: missing()},
+            "Example/Model": {IN: known(Decimal("1")), OUT: known(Decimal("2"))},
+            "example/unknown": {IN: missing(), OUT: missing()}})
+        for result in self.results.values():
+            self.assertIsNone(result.reason)
+            self.assertEqual(result.policy, PolicyRef("mpw-offers-openrouter", 1))
+
+    def test_amount_states_follow_the_raw_row(self):
+        cases = [({}, missing(), missing()), ({"pricing": {}}, missing(), missing()),
+                 ({"pricing": {"prompt": None, "completion": None}}, null(), null()),
+                 ({"pricing": {"completion": "0"}}, missing(), known(Decimal("0"))),
+                 ({"pricing": {"prompt": 0, "completion": "x"}}, known(Decimal("0")), malformed('"x"'))]
+        for extra, first, second in cases:
+            result = one(dict({"id": "m"}, **extra))
+            self.assertEqual(amounts(result.emitted[0]), {IN: first, OUT: second}, extra)
+            self.assertEqual(result.outcome, OO.INTERPRETED if first.is_known and second.is_known else OO.PARTIAL)
+
+    def test_identity_is_the_exact_offering_id(self):
+        for name, result in self.results.items():
+            (emitted,) = result.emitted
+            self.assertEqual(emitted.key, OfferKey(IDENTITY_SCHEME, "openrouter", "openrouter.api", name, None))
+            self.assertEqual(emitted.state.offer_id, offer_id(emitted.key))
+        ids = {name: result.emitted[0].state.offer_id for name, result in self.results.items()}
+        self.assertEqual(len(set(ids.values())), 5)                              # suffix and case variants are distinct
+        self.assertEqual(ids, OFFER_IDS)
+
+    def test_one_group_with_two_list_rates_in_usd_per_million_tokens(self):
+        for result in self.results.values():
+            state = result.emitted[0].state
+            (group,) = state.price_groups
+            self.assertEqual(group.applicability, Applicability.unrepresented())
+            self.assertEqual([c.dimension.kind for c in group.components], [IN, OUT])
+            for component in group.components:
+                self.assertIsNone(component.dimension.other)
+                self.assertIs(component.commercial_role, CommercialRole.LIST)
+                self.assertEqual(component.currency, known("USD"))
+                self.assertEqual(component.unit, known(BillingUnit("token", 1000000)))
+            self.assertEqual((state.conditions, state.eligibility, state.usage_limits, state.program_references),
+                             ((), (), (), ()))
+
+    def test_every_other_pricing_key_is_uninterpreted_terms_possible(self):
+        fields = {name: [(f.field_path, f.field_class, f.tagged_value.tree) for f in result.emitted[0].state.uninterpreted]
+                  for name, result in self.results.items()}
+        self.assertEqual(fields.pop("example/model"), [
+            ('$.pricing["discount"]', FieldClass.TERMS_POSSIBLE, ("o", (("batch_only", ("b", True)),))),
+            ('$.pricing["image"]', FieldClass.TERMS_POSSIBLE, ("s", "0.02")),
+            ('$.pricing["input_cache_read"]', FieldClass.TERMS_POSSIBLE, ("s", "0.0000002")),
+            ('$.pricing["request"]', FieldClass.TERMS_POSSIBLE, ("s", "0.01"))])
+        self.assertEqual(set(map(tuple, fields.values())), {()})
+        odd = one({"id": "m", "pricing": {"prompt": "0", "completion": "0", "a\"b": 0, "é": None, "": [], "x.y": "0"}})
+        self.assertEqual([(f.field_path, f.tagged_value.tree) for f in odd.emitted[0].state.uninterpreted],
+                         [('$.pricing[""]', ("a", ())), ('$.pricing["\\u00e9"]', ("n",)),
+                          ('$.pricing["a\\"b"]', ("d", "0")), ('$.pricing["x.y"]', ("s", "0"))])
+        self.assertEqual({f.field_class for f in odd.emitted[0].state.uninterpreted}, {FieldClass.TERMS_POSSIBLE})
+
+    def test_only_pricing_is_read(self):
+        base = one(MODEL).emitted[0].state.content_digest
+        noisy = dict(MODEL, context_length=128000, expiration_date="2026-12-01", top_provider={"is_moderated": True},
+                     canonical_slug="other", architecture={"modality": "text"})
+        self.assertEqual(one(noisy).emitted[0].state.content_digest, base)
+        self.assertNotEqual(one({"id": "m", "pricing": dict(MODEL["pricing"], request="0")}).emitted[0].state.content_digest,
+                            base)
+        self.assertNotEqual(one({"id": "m", "pricing": dict(MODEL["pricing"], prompt="0.0000011")}).emitted[0]
+                            .state.content_digest, base)
+        self.assertNotEqual(one({"id": "m", "pricing": dict(MODEL["pricing"], completion=None)}).emitted[0]
+                            .state.content_digest, base)
+
+    def test_display_name(self):
+        self.assertEqual({name: result.emitted[0].display_name for name, result in self.results.items()},
+                         {"example/model": known("Example Model"), "example/model:free": missing(),
+                          "example/model:extended": missing(), "Example/Model": missing(),
+                          "example/unknown": missing()})
+        for raw, expected in ((None, null()), ("", known("")), (5, malformed("5e0")), (["a"], malformed('["a"]'))):
+            self.assertEqual(one(dict(MODEL, name=raw)).emitted[0].display_name, expected)
+
+    def test_evidence_and_provenance(self):
+        made = frame(3, [MODEL], observed_at=T0 + 3 * DAY - HOUR)
+        result = policy.interpret_row(made.snapshot, made.observations[0])
+
+        def ref(path):
+            return EvidenceRef(EvidenceKind.FEED_OBSERVATION, 3, "m", "openrouter", acquisition.OPENROUTER_CATALOG_URL,
+                               "openrouter-models-v1", path, T0 + 3 * DAY - HOUR)
+        self.assertEqual(result.evidence, ref("$"))
+        (group,) = result.emitted[0].state.price_groups
+        origin = Origin(OriginKind.DERIVED, "usd_per_token_to_usd_per_million")
+        self.assertEqual([c.provenance for c in group.components], [
+            ProvenanceRecord((ref("$.pricing.prompt"),), origin, policy.POLICY, None, "openrouter.v1.prompt", ()),
+            ProvenanceRecord((ref("$.pricing.completion"),), origin, policy.POLICY, None, "openrouter.v1.completion", ())])
+        absent = one({"id": "m"})
+        self.assertEqual([c.provenance.evidence[0].field_path for c in absent.emitted[0].state.price_groups[0].components],
+                         ["$.pricing.prompt", "$.pricing.completion"])
+
+    def test_golden_content(self):
+        digests = {name: result.emitted[0].state.content_digest for name, result in self.results.items()}
+        self.assertEqual(digests, CONTENT_DIGESTS)
+        state = self.results["example/model:extended"].emitted[0].state
+        text = encode_tagged(content_tree(
+            price_groups=state.price_groups, conditions=state.conditions, eligibility=state.eligibility,
+            usage_limits=state.usage_limits, program_references=state.program_references,
+            uninterpreted=state.uninterpreted))
+        self.assertEqual(text, EXTENDED_CONTENT)
+        self.assertEqual(state.content_digest, digest("mpw-content-v1", content_tree(
+            price_groups=state.price_groups, uninterpreted=(), conditions=(), eligibility=(), usage_limits=(),
+            program_references=())))
+
+    def test_inputs_are_not_mutated_and_results_are_detached(self):
+        made = fixture_frame()
+        row = made.observations[0]
+        before = (json.dumps(row.source_record, sort_keys=True), json.dumps(row.conditions, sort_keys=True))
+        result = policy.interpret_row(made.snapshot, row)
+        digest = result.emitted[0].state.content_digest
+        self.assertEqual((json.dumps(row.source_record, sort_keys=True), json.dumps(row.conditions, sort_keys=True)), before)
+        row.conditions["discount"]["batch_only"] = False
+        row.source_record["pricing"]["discount"]["batch_only"] = False
+        self.assertEqual(result.emitted[0].state.uninterpreted[0].tagged_value.tree, ("o", (("batch_only", ("b", True)),)))
+        self.assertEqual(result.emitted[0].state.content_digest, digest)
+
+    def test_the_result_depends_on_the_snapshot_only_through_its_source(self):       # R14
+        first = frame(1, [MODEL, {"id": "n", "pricing": {"prompt": "x"}}])
+        later = frame(9, [MODEL, {"id": "n", "pricing": {"prompt": "x"}}, {"id": "o"}], at=T0 + 40 * DAY)
+        for a, b in zip(first.observations, later.observations):
+            x, y = policy.interpret_row(first.snapshot, a), policy.interpret_row(later.snapshot, b)
+            self.assertEqual((x.outcome, x.reason, [(e.key, e.state.content_digest, e.display_name) for e in x.emitted]),
+                             (y.outcome, y.reason, [(e.key, e.state.content_digest, e.display_name) for e in y.emitted]))
+
+
 if __name__ == "__main__":
     unittest.main()
