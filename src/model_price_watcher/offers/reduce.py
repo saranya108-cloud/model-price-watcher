@@ -8,13 +8,17 @@ the clock or a registry of code, and no function takes ``now``.
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import dataclass
 from typing import Callable
 
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord
 
 from .interpret import canonical_frames
-from .model import NormalizedObservation, ObservationOutcome, SnapshotInterpretation, SnapshotOutcome
+from .model import (
+    CloseReason, EmittedOffer, ModelRef, NormalizedObservation, ObservationOutcome, Offer, OfferKey, OfferState,
+    Presence, SnapshotInterpretation, SnapshotOutcome, StateOccurrence,
+)
 from .registry import (
     Manifest, PolicyDeclaration, PolicyPosture, RecognitionOutcome, declaration_for, recognize_source,
     require_declared_discriminator,
@@ -105,7 +109,12 @@ def interpret_snapshot(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
                        frame: SnapshotFrame) -> SnapshotInterpretation:
     """Recognize one snapshot, check it, and run its policy's code on each row (§D.1, AM-14 §3)."""
     _check_manifest_and_policies(manifest, policies)
-    frame = _check_frame(frame)
+    return _interpret(manifest, policies, _check_frame(frame))
+
+
+def _interpret(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
+               frame: SnapshotFrame) -> SnapshotInterpretation:
+    """``interpret_snapshot`` on checked arguments and a frame already in storage order."""
     snapshot, rows = frame.snapshot, frame.observations
     recognition = recognize_source(manifest, provider=snapshot.provider, location=snapshot.source.location,
                                    metadata=snapshot.source.metadata, row_count=len(rows))
@@ -136,3 +145,135 @@ def interpret_snapshot(manifest: Manifest, policies: dict[PolicyRef, RowPolicy],
     else:
         outcome = SnapshotOutcome.INTERPRETED
     return SnapshotInterpretation(snapshot.id, policy, outcome, None, None, observations)
+
+
+# ---------------------------------------------------------------------------
+# History (§D.5; AM-14 §4).
+
+@dataclass(frozen=True)
+class Reduction:
+    """One provider's history: every snapshot's interpretation in storage order, and its offers by offer_id."""
+
+    provider: str
+    snapshots: tuple[SnapshotInterpretation, ...]
+    offers: tuple[Offer, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.provider) is not str:
+            raise TypeError("provider must be str")
+        if type(self.snapshots) is not tuple or any(type(s) is not SnapshotInterpretation for s in self.snapshots):
+            raise TypeError("snapshots must be a tuple of SnapshotInterpretation")
+        if type(self.offers) is not tuple or any(type(o) is not Offer for o in self.offers):
+            raise TypeError("offers must be a tuple of Offer")
+        ids = [offer.offer_id for offer in self.offers]
+        if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
+            raise ValueError("offers must be in strictly increasing offer_id order")
+
+
+_ROW_PRESENCE = {
+    ObservationOutcome.ROW_INCONSISTENT: (CloseReason.UNINTERPRETABLE, Presence.LATEST_ROW_INCONSISTENT),
+    ObservationOutcome.EVIDENCE_ONLY: (CloseReason.UNINTERPRETABLE, Presence.LATEST_EVIDENCE_ONLY),
+    ObservationOutcome.INTERPRETED: (CloseReason.ABSENT, Presence.ABSENT_FROM_LATEST),     # R13
+    ObservationOutcome.PARTIAL: (CloseReason.ABSENT, Presence.ABSENT_FROM_LATEST),
+}
+_SNAPSHOT_PRESENCE = {
+    SnapshotOutcome.UNSUPPORTED_SOURCE: (CloseReason.UNINTERPRETABLE, Presence.LATEST_SNAPSHOT_UNSUPPORTED),
+    SnapshotOutcome.SNAPSHOT_INCONSISTENT: (CloseReason.UNINTERPRETABLE, Presence.LATEST_SNAPSHOT_INCONSISTENT),
+}
+_ABSENT = (CloseReason.ABSENT, Presence.ABSENT_FROM_LATEST)
+
+
+class _Track:
+    """The reducer's working record for one offer. Never returned."""
+
+    __slots__ = ("key", "offer_id", "display_name", "closed", "state", "evidence", "episode", "presence")
+
+    def __init__(self, key: OfferKey, offer_id: str) -> None:
+        self.key, self.offer_id = key, offer_id
+        self.display_name = None
+        self.closed: list[StateOccurrence] = []
+        self.state: OfferState | None = None              # the open occurrence's state, if one is open
+        self.evidence: list[EvidenceRef] = []
+        self.episode = -1
+        self.presence: Presence | None = None
+
+    def close(self, reason: CloseReason) -> None:
+        if self.state is not None:
+            self.closed.append(self._occurrence(reason))
+            self.state, self.evidence = None, []
+
+    def open(self, state: OfferState, ref: EvidenceRef, *, new_episode: bool) -> None:
+        if new_episode:
+            self.episode += 1
+        self.state, self.evidence = state, [ref]
+
+    def _occurrence(self, reason: CloseReason) -> StateOccurrence:
+        first, last = self.evidence[0], self.evidence[-1]
+        return StateOccurrence(self.offer_id, len(self.closed), self.state, self.state.content_digest,
+                               first.snapshot_id, first.observed_at, last.snapshot_id, last.observed_at,
+                               self.episode, reason, tuple(self.evidence))
+
+    def offer(self) -> Offer:
+        occurrences = list(self.closed)
+        if self.state is not None:
+            occurrences.append(self._occurrence(CloseReason.OPEN))
+        key = self.key
+        model = ModelRef(key.seller_id, key.commercial_channel_id, key.exact_provider_catalog_id, self.display_name)
+        return Offer(key, self.offer_id, model, tuple(occurrences), self.presence)
+
+
+def _emit(track: _Track, emitted: EmittedOffer, observation: NormalizedObservation,
+          snapshot: SnapshotRecord, previous: SnapshotRecord | None) -> None:
+    """§D.5 steps 2–3 for an offer its row emits (R10)."""
+    ref, state = observation.evidence, emitted.state
+    track.display_name, track.presence = emitted.display_name, Presence.PRESENT     # R15
+    if track.state is None:
+        track.open(state, ref, new_episode=True)
+        return
+    if (previous is not None and snapshot.started_at < previous.completed_at) \
+            or ref.observed_at <= track.evidence[-1].observed_at:
+        track.close(CloseReason.TIME_ORDER_RESET)
+        track.open(state, ref, new_episode=False)
+    elif state.content_digest != track.state.content_digest:
+        track.close(CloseReason.CONTENT_CHANGED)
+        track.open(state, ref, new_episode=False)
+    else:
+        track.evidence.append(ref)
+
+
+def reduce_history(manifest: Manifest, policies: dict[PolicyRef, RowPolicy], provider: str,
+                   frames: tuple[SnapshotFrame, ...]) -> Reduction:
+    """Reduce one provider's stored history, snapshot by snapshot in storage order (§D.5, R9–R13)."""
+    _check_manifest_and_policies(manifest, policies)
+    ordered = canonical_frames(provider, frames)
+    snapshots: list[SnapshotInterpretation] = []
+    tracks: dict[str, _Track] = {}
+    previous: SnapshotRecord | None = None
+    for frame in ordered:
+        interpretation = _interpret(manifest, policies, frame)
+        snapshots.append(interpretation)
+        barrier = _SNAPSHOT_PRESENCE.get(interpretation.outcome)
+        if barrier is not None:                                              # no row of it is read
+            for track in tracks.values():
+                track.close(barrier[0])
+                track.presence = barrier[1]
+        else:
+            rows = {o.evidence.offering_id: o for o in interpretation.observations}
+            emitted: dict[str, tuple[EmittedOffer, NormalizedObservation]] = {}
+            for observation in interpretation.observations:
+                for item in observation.emitted:
+                    emitted[item.state.offer_id] = (item, observation)
+                    if item.state.offer_id not in tracks:
+                        tracks[item.state.offer_id] = _Track(item.key, item.state.offer_id)
+            for track in tracks.values():
+                if track.offer_id in emitted:
+                    item, observation = emitted[track.offer_id]
+                    _emit(track, item, observation, frame.snapshot, previous)
+                    continue
+                row = rows.get(track.key.exact_provider_catalog_id)
+                reason, presence = _ABSENT if row is None else _ROW_PRESENCE[row.outcome]
+                track.close(reason)
+                track.presence = presence
+        previous = frame.snapshot
+    offers = tuple(tracks[offer_id].offer() for offer_id in sorted(tracks))
+    return Reduction(provider, tuple(snapshots), offers)

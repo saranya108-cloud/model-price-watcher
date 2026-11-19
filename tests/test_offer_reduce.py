@@ -17,7 +17,9 @@ from model_price_watcher.offers.model import (
     PriceComponent, PriceGroup, ProductDiscriminator, SnapshotInconsistencyReason, SnapshotInterpretation,
     SnapshotOutcome, StateOccurrence, UnsupportedSourceReason,
 )
-from model_price_watcher.offers.reduce import MissingPolicyError, PolicyContractError, interpret_snapshot
+from model_price_watcher.offers.reduce import (
+    MissingPolicyError, PolicyContractError, Reduction, interpret_snapshot, reduce_history,
+)
 from model_price_watcher.offers.registry import (
     DiscriminatorEmission, DiscriminatorEmissionError, Manifest, PolicyDeclaration, PolicyPosture, RegistryError,
     SourceBinding, VariableField, VariableRule, emit_discriminator,
@@ -470,3 +472,252 @@ class SnapshotTests(unittest.TestCase):
         one(frame)
         self.assertEqual(frame, before)
         self.assertEqual([o.offering_id for o in frame.observations], ["b", "a"])
+
+
+# ---------------------------------------------------------------------------
+# History (D.5; AM-14 §4)
+
+class HistoryTests(unittest.TestCase):
+    def offer(self, *frames, name="m", **kwargs):
+        return by_catalog_id(run(*frames, **kwargs))[name]
+
+    def test_hi1_a_b_a(self):
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.20"}), snap(3, {"m": "0.10"}))
+        self.assertEqual(shape(offer), [(0, 0, "CONTENT_CHANGED", 1, 1), (1, 0, "CONTENT_CHANGED", 2, 2),
+                                        (2, 0, "OPEN", 3, 3)])
+        first, second, third = offer.occurrences
+        self.assertEqual(first.content_digest, third.content_digest)
+        self.assertNotEqual(first.content_digest, second.content_digest)
+        self.assertEqual({o.offer_id for o in offer.occurrences}, {offer.offer_id})   # OI-2
+        self.assertIs(offer.presence, P.PRESENT)
+        self.assertIs(offer.last_known_occurrence, third)
+
+    def test_hi2_unchanged_scans_extend_one_occurrence(self):                    # OI-1
+        frames = [snap(n, {"m": "0.10"}) for n in (1, 2, 3)]
+        offer = self.offer(*frames)
+        self.assertEqual(shape(offer), [(0, 0, "OPEN", 1, 3)])
+        (only,) = offer.occurrences
+        self.assertEqual(only.evidence, tuple(row_ref(f.snapshot, f.observations[0]) for f in frames))
+        self.assertEqual((only.first_observed_at, only.last_observed_at), (T0 + DAY, T0 + 3 * DAY))
+        self.assertEqual(only.state.price_groups[0].components[0].provenance.evidence[0].snapshot_id, 1)
+
+    def test_hi3_is10_recognized_empty_snapshot_is_absence(self):
+        result = run(snap(1, {"a": "0.10", "b": "0.20"}), snap(2, {"a": "0.10", "b": "0.20"}), snap(3))
+        self.assertEqual([s.outcome for s in result.snapshots], [SO.INTERPRETED] * 3)
+        self.assertEqual(len(result.offers), 2)
+        for offer in result.offers:
+            self.assertIs(offer.presence, P.ABSENT_FROM_LATEST)
+            self.assertEqual(shape(offer), [(0, 0, "ABSENT", 1, 2)])
+
+    def test_hi4_unsupported_snapshot_is_a_barrier_without_fallback(self):
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10"}),
+                           snap(3, {"m": "0.10"}, extra={"note": "x"}))
+        self.assertIs(offer.presence, P.LATEST_SNAPSHOT_UNSUPPORTED)
+        self.assertEqual(shape(offer), [(0, 0, "UNINTERPRETABLE", 1, 2)])        # snapshot 3 supports nothing
+        self.assertEqual(offer.last_known_occurrence.last_snapshot_id, 2)
+
+    def test_is9_unsupported_empty_snapshot_is_not_absence(self):
+        for options in (dict(extra={"note": "x"}), dict(location=URL + "/v2"), dict(contract="fictional-v9")):
+            offer = self.offer(snap(1, {"m": "0.10"}), snap(2, **options))
+            self.assertIs(offer.presence, P.LATEST_SNAPSHOT_UNSUPPORTED)
+            self.assertEqual(shape(offer), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+
+    def test_is11_inconsistent_empty_snapshot_is_not_absence(self):
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, count=3))
+        self.assertIs(offer.presence, P.LATEST_SNAPSHOT_INCONSISTENT)
+        self.assertEqual(shape(offer), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10"}, count=True))
+        self.assertIs(offer.presence, P.LATEST_SNAPSHOT_INCONSISTENT)
+
+    def test_latest_snapshot_decides_presence_and_the_close_reason_is_kept(self):   # R11
+        base = (snap(1, {"m": "0.10"}), snap(2))                                 # absent since snapshot 2
+        for last, presence in [(snap(3, extra={"note": "x"}), P.LATEST_SNAPSHOT_UNSUPPORTED),
+                               (snap(3, count=1), P.LATEST_SNAPSHOT_INCONSISTENT),
+                               (snap(3, {"m": {"defect": True}}), P.LATEST_ROW_INCONSISTENT),
+                               (snap(3, {"m": {"no_quote": True}}), P.LATEST_EVIDENCE_ONLY),
+                               (snap(3, {"other": "0.10"}), P.ABSENT_FROM_LATEST)]:
+            offer = self.offer(*base, last)
+            self.assertIs(offer.presence, presence)
+            self.assertEqual(shape(offer), [(0, 0, "ABSENT", 1, 1)])
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, extra={"note": "x"}), snap(3))
+        self.assertIs(offer.presence, P.ABSENT_FROM_LATEST)                      # a later valid absence
+        self.assertEqual(shape(offer), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+
+    def test_hi5_return_starts_a_new_presence_episode(self):
+        for gap in (snap(2), snap(2, {"other": "0.10"}), snap(2, extra={"note": "x"}), snap(2, count=5),
+                    snap(2, {"m": {"defect": True}}), snap(2, {"m": {"no_quote": True}}),
+                    snap(2, {"m": "0.10"}, contract="fictional-v2")):
+            offer = self.offer(snap(1, {"m": "0.10"}), gap, snap(3, {"m": "0.10"}), snap(4, {"m": "0.10"}))
+            self.assertEqual([(o.occurrence_index, o.presence_episode, o.first_snapshot_id, o.last_snapshot_id)
+                              for o in offer.occurrences], [(0, 0, 1, 1), (1, 1, 3, 4)])
+            self.assertEqual(offer.occurrences[0].content_digest, offer.occurrences[1].content_digest)
+            self.assertIs(offer.occurrences[1].close_reason, C.OPEN)
+            self.assertIs(offer.presence, P.PRESENT)
+
+    def test_hi6_time_order_reset(self):                                         # R10
+        cases = {
+            "started before the previous completion": snap(2, {"m": "0.10"}, started=T0 + DAY - timedelta(seconds=1)),
+            "observed at the same instant": snap(2, {"m": {"price": "0.10", "observed_at": T0 + DAY}}),
+            "observed earlier": snap(2, {"m": {"price": "0.10", "observed_at": T0}}),
+            "content changed too": snap(2, {"m": {"price": "0.20", "observed_at": T0}}),
+        }
+        for name, second in cases.items():
+            with self.subTest(case=name):
+                offer = self.offer(snap(1, {"m": "0.10"}), second, snap(3, {"m": "0.10"}))
+                self.assertEqual([(o.close_reason, o.presence_episode) for o in offer.occurrences][:2],
+                                 [(C.TIME_ORDER_RESET, 0), (C.OPEN if name != "content changed too"
+                                                            else C.CONTENT_CHANGED, 0)])
+                self.assertIs(offer.presence, P.PRESENT)
+        ok = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.10"}, started=T0 + DAY))   # start == completion
+        self.assertEqual(shape(ok), [(0, 0, "OPEN", 1, 2)])
+        row = self.offer(snap(1, {"m": "0.10", "n": "0.10"}),                    # only the row that went back
+                         snap(2, {"m": "0.10", "n": {"price": "0.10", "observed_at": T0}}), name="n")
+        self.assertEqual(shape(row), [(0, 0, "TIME_ORDER_RESET", 1, 1), (1, 0, "OPEN", 2, 2)])
+        self.assertEqual(shape(self.offer(snap(1, {"m": "0.10", "n": "0.10"}),
+                                          snap(2, {"m": "0.10", "n": {"price": "0.10", "observed_at": T0}}))),
+                         [(0, 0, "OPEN", 1, 2)])
+
+    def test_time_order_applies_to_adjacent_presence_only(self):
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2), snap(3, {"m": {"price": "0.10", "observed_at": T0}}))
+        self.assertEqual(shape(offer), [(0, 0, "ABSENT", 1, 1), (1, 1, "OPEN", 3, 3)])
+
+    def test_row_level_presence_without_fallback(self):                          # D.4 rules; AM-14 §4
+        base = snap(1, {"a": "0.10", "b": "0.20", "c": "0.30"})
+        latest = snap(2, {"a": {"defect": True}, "b": {"no_quote": True}, "d": "0.40"})
+        result = run(base, latest)
+        self.assertIs(result.snapshots[1].outcome, SO.PARTIALLY_INTERPRETED)
+        offers = by_catalog_id(result)
+        self.assertEqual({name: offer.presence for name, offer in offers.items()},
+                         {"a": P.LATEST_ROW_INCONSISTENT, "b": P.LATEST_EVIDENCE_ONLY,
+                          "c": P.ABSENT_FROM_LATEST, "d": P.PRESENT})
+        self.assertEqual(shape(offers["a"]), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+        self.assertEqual(shape(offers["b"]), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+        self.assertEqual(shape(offers["c"]), [(0, 0, "ABSENT", 1, 1)])
+        self.assertEqual(shape(offers["d"]), [(0, 0, "OPEN", 2, 2)])
+        self.assertEqual(offers["a"].last_known_occurrence.last_snapshot_id, 1)
+
+    def test_rows_that_never_emit_create_no_offer(self):
+        result = run(snap(1, {"a": {"defect": True}, "b": {"no_quote": True}}),
+                     snap(2, {"a": "0.10"}, contract="fictional-v2"), snap(3, {"a": "0.10"}, count=9))
+        self.assertEqual(result.offers, ())
+        self.assertEqual([s.outcome for s in result.snapshots],
+                         [SO.PARTIALLY_INTERPRETED, SO.EVIDENCE_ONLY, SO.SNAPSHOT_INCONSISTENT])
+
+    def test_evidence_only_snapshot(self):                                       # AM-14 §4 last sentence; R12
+        result = run(snap(1, {"a": "0.10", "b": "0.20"}), snap(2, {"a": "0.10"}, contract="fictional-v2"))
+        self.assertIs(result.snapshots[1].outcome, SO.EVIDENCE_ONLY)
+        offers = by_catalog_id(result)
+        self.assertIs(offers["a"].presence, P.LATEST_EVIDENCE_ONLY)
+        self.assertEqual(shape(offers["a"]), [(0, 0, "UNINTERPRETABLE", 1, 1)])
+        self.assertIs(offers["b"].presence, P.ABSENT_FROM_LATEST)
+        self.assertEqual(shape(offers["b"]), [(0, 0, "ABSENT", 1, 1)])
+
+    def test_is5_defective_row_suppresses_its_whole_family(self):
+        family = {"tiers": ["flex", "priority"]}
+        result = run(snap(1, {"fam": family, "solo": "0.10"}), snap(2, {"fam": family, "solo": "0.10"}),
+                     snap(3, {"fam": dict(family, defect=True), "solo": "0.10"}))
+        offers = by_catalog_id(result)
+        self.assertEqual(sorted(offers), ["fam#flex", "fam#priority", "solo"])
+        self.assertEqual(len({o.offer_id for o in result.offers}), 3)             # OI-7 through the reducer
+        for name in ("fam#flex", "fam#priority"):
+            self.assertIs(offers[name].presence, P.LATEST_ROW_INCONSISTENT)
+            self.assertEqual(shape(offers[name]), [(0, 0, "UNINTERPRETABLE", 1, 2)])
+        self.assertIs(offers["solo"].presence, P.PRESENT)
+        self.assertEqual(shape(offers["solo"]), [(0, 0, "OPEN", 1, 3)])
+        self.assertIs(result.snapshots[2].outcome, SO.PARTIALLY_INTERPRETED)
+
+    def test_family_member_no_longer_listed_is_absent(self):                     # R13
+        result = run(snap(1, {"fam": {"tiers": ["flex", "priority"]}}), snap(2, {"fam": {"tiers": ["flex"]}}),
+                     snap(3, {"fam": {"tiers": ["flex", "priority"]}}))
+        offers = by_catalog_id(result)
+        self.assertEqual(shape(offers["fam#flex"]), [(0, 0, "OPEN", 1, 3)])
+        self.assertEqual(shape(offers["fam#priority"]), [(0, 0, "ABSENT", 1, 1), (1, 1, "OPEN", 3, 3)])
+        gone = by_catalog_id(run(snap(1, {"fam": {"tiers": ["flex", "priority"]}}), snap(2, {"fam": "0.10"})))
+        self.assertEqual({n: o.presence for n, o in gone.items()},
+                         {"fam": P.PRESENT, "fam#flex": P.ABSENT_FROM_LATEST, "fam#priority": P.ABSENT_FROM_LATEST})
+
+    def test_states_are_compared_by_content_digest(self):
+        same = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": "0.1"}), snap(3, {"m": "1.0E-1"}))
+        self.assertEqual(shape(same), [(0, 0, "OPEN", 1, 3)])                    # one number, three spellings
+        flag = lambda value: {"m": {"price": "0.10", "conditions": {"flag": value}}}
+        typed = self.offer(snap(1, flag(True)), snap(2, flag(1)), snap(3, flag(Decimal("1"))), snap(4, flag("1")))
+        self.assertEqual(shape(typed), [(0, 0, "CONTENT_CHANGED", 1, 1), (1, 0, "CONTENT_CHANGED", 2, 3),
+                                        (2, 0, "OPEN", 4, 4)])                    # True, then the number 1, then "1"
+
+    def test_partial_state_is_history_too(self):                                 # D.9
+        offer = self.offer(snap(1, {"m": "0.10"}), snap(2, {"m": None}), snap(3, {"m": None}))
+        self.assertEqual(shape(offer), [(0, 0, "CONTENT_CHANGED", 1, 1), (1, 0, "OPEN", 2, 3)])
+
+    def test_display_name_is_not_commercial_content(self):                       # R15
+        named = lambda name: {"m": {"price": "0.10", "name": name}}
+        offer = self.offer(snap(1, named("Old")), snap(2, named("New")), snap(3))
+        self.assertEqual(shape(offer), [(0, 0, "ABSENT", 1, 2)])
+        self.assertEqual(offer.model_ref, ModelRef("fictional", "fictional.api", "m", known("New")))
+
+    def test_result_shape(self):
+        empty = run()
+        self.assertEqual((empty.provider, empty.snapshots, empty.offers), ("fictional", (), ()))
+        frames = (snap(1, {"z": "1", "a": "1", "M": "1"}), snap(2, extra={"note": "x"}), snap(3),
+                  snap(4, {"a": "1"}, contract="fictional-v2"), snap(5, {"a": "1"}, count=4))
+        result = run(*frames)
+        self.assertIs(type(result), Reduction)
+        self.assertEqual([s.snapshot_id for s in result.snapshots], [1, 2, 3, 4, 5])   # D.5 step 1: every snapshot
+        ids = [offer.offer_id for offer in result.offers]
+        self.assertEqual(ids, sorted(ids))                                       # D.7
+        self.assertEqual(len(ids), 3)
+        for offer in result.offers:
+            self.assertEqual(offer.offer_id, offer_id(offer.offer_key))
+            self.assertIs(offer.presence, P.LATEST_SNAPSHOT_INCONSISTENT)
+        with self.assertRaises(ValueError): Reduction("fictional", (), tuple(reversed(result.offers)))
+        with self.assertRaises(TypeError): Reduction("fictional", [], ())
+
+    def test_frames_are_taken_in_storage_order(self):                            # carried from U3b (H5)
+        frames = [snap(1, {"m": "0.10", "n": "0.10"}), snap(2, {"m": "0.20", "n": "0.10"}), snap(3),
+                  snap(4, {"n": "0.10", "m": "0.20"}), snap(5, {"m": "0.20"}, extra={"note": "x"})]
+        expected = encode_tagged(tag(run(*frames)))
+        shuffler = random.Random(7)
+        for _ in range(5):
+            mixed = [SnapshotFrame(f.snapshot, tuple(shuffler.sample(f.observations, len(f.observations))))
+                     for f in shuffler.sample(frames, len(frames))]
+            self.assertEqual(encode_tagged(tag(run(*mixed))), expected)
+        tie = [snap(1, {"m": "0.10"}), snap(3, {"m": "0.30"}, at=T0 + 2 * DAY, started=T0 + 2 * DAY),
+               snap(2, {"m": "0.20"}, at=T0 + 2 * DAY, started=T0 + DAY)]         # same completion: id decides
+        offer = by_catalog_id(run(*tie))["m"]
+        self.assertEqual([o.first_snapshot_id for o in offer.occurrences], [1, 2, 3])
+
+    def test_pf5_ambient_decimal_context(self):
+        frames = [snap(1, {"m": "0.123456789", "f": {"tiers": ["flex"]}}), snap(2, {"m": "0.123456788"}),
+                  snap(3, {"m": "0.123456788"}, count=Decimal("1.0"))]
+        expected = encode_tagged(tag(run(*frames)))
+        with localcontext() as context:
+            context.prec = 1
+            self.assertEqual(encode_tagged(tag(run(*frames))), expected)
+        self.assertEqual(shape(by_catalog_id(run(*frames))["m"]),
+                         [(0, 0, "CONTENT_CHANGED", 1, 1), (1, 0, "OPEN", 2, 3)])
+
+    def test_snapshot_rules_hold_through_the_reducer(self):
+        frame, family = snap(1, {"a": "0.10", "b": "0.20"}), snap(1, {"a": {"tiers": ["flex"]}})
+        for name, policy in contract_breakers().items():
+            with self.subTest(case=name), self.assertRaises(PolicyContractError): run(frame, policy=policy)
+        with self.assertRaises(LookupError): run(snap(1, {"a": "0.10"}), snap(2, {"a": {"boom": True}}))
+        with self.assertRaises(DiscriminatorEmissionError): run(snap(1, {"a": {"tiers": ["batch"]}}), policy=Direct())
+        with self.assertRaises(MissingPolicyError): run(frame, policies={})
+        with self.assertRaises(MissingPolicyError): run(snap(1, extra={"note": "x"}), snap(2), policies={})
+        self.assertEqual(run(snap(1, {"a": "0.10"}, extra={"note": "x"}), policies={}).offers, ())
+        for policies, error in [([(REF, Fictional())], TypeError), ({REF: "code"}, TypeError),
+                                ({PolicyRef("mpw-offers-other", 1): Fictional()}, RegistryError)]:
+            with self.assertRaises(error): reduce_history(MANIFEST, policies, "fictional", (family,))
+            with self.assertRaises(error): reduce_history(MANIFEST, policies, "fictional", ())
+        frames = (snap(2, {"b": {"tiers": ["flex"]}, "a": {"price": "0.10", "conditions": {"k": [Decimal("1")]}}}),
+                  snap(1, {"a": "0.10"}))
+        before = copy.deepcopy(frames)
+        run(*frames)
+        self.assertEqual(frames, before)
+
+    def test_caller_errors(self):
+        good = snap(1, {"m": "0.10"})
+        for frames, error in [((good, good), ValueError), ((snap(1, provider="other"),), ValueError),
+                              ([good], TypeError), ((good.snapshot,), TypeError)]:
+            with self.assertRaises(error): reduce_history(MANIFEST, {REF: Fictional()}, "fictional", frames)
+        with self.assertRaises(TypeError): reduce_history(MANIFEST, {REF: Fictional()}, 5, (good,))
+        with self.assertRaises(TypeError): reduce_history("manifest", {REF: Fictional()}, "fictional", (good,))
