@@ -822,3 +822,13 @@ class UnchangedRowTests(unittest.TestCase):
         self.assertEqual(calls, [(1, "m")])
         self.assertEqual(shape(by_catalog_id(result)["m"]), [(0, 0, "OPEN", 1, 2)])
 
+    def test_quote_basis_and_non_json_evidence(self):
+        quote = AdvertisedTokenQuote(BASIS, Decimal("1"), None)
+        for field in dataclasses.fields(BASIS):                                  # each basis field alone
+            other = AdvertisedTokenQuote(dataclasses.replace(BASIS, **{field.name: "changed"}), Decimal("1"), None)
+            calls, _ = self.calls(snap(1, {"m": {"quote": quote}}), snap(2, {"m": {"quote": other}}))
+            self.assertEqual(calls, [(1, "m"), (2, "m")], field.name)
+        for odd in ((1, 2), T0, K.ROUTE_PRODUCT, BASIS, b"x"):                    # never the same as anything
+            row = {"m": {"price": "0.10", "note": odd}}
+            calls, _ = self.calls(snap(1, row), snap(2, row), snap(3, row))
+            self.assertEqual(calls, [(1, "m"), (2, "m"), (3, "m")], repr(odd))
