@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .canonical import PreTagged
-from .values import FieldClass, ProvenanceRecord, Value, not_represented
+from .values import EvidenceRef, FieldClass, PolicyRef, ProvenanceRecord, Value, not_represented
 
 IDENTITY_SCHEME = "mpw-offer-identity-v1"
 _OFFER_ID_PREFIX = "mpwo1:"
@@ -491,3 +491,270 @@ class SnapshotInconsistencyReason(enum.Enum):
 
     TOTAL_COUNT_INVALID = "total_count_invalid"
     TOTAL_COUNT_MISMATCH = "total_count_mismatch"
+
+
+# --- Gate 1b U3c: interpretation and history records (C.7, C.14, AM-14 §3–§4, AM-15 §5) ---
+
+
+def _require_optional_type(name: str, value: object, kind: type) -> None:
+    if value is not None and type(value) is not kind:
+        raise TypeError(f"{name} must be {kind.__name__} or None")
+
+
+def _require_int(name: str, value: object) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be int")
+
+
+def _require_aware_time(name: str, value: object) -> None:
+    if type(value) is not datetime:
+        raise TypeError(f"{name} must be a datetime")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+
+
+class ObservationOutcome(enum.Enum):
+    INTERPRETED = "interpreted"
+    PARTIAL = "partial"
+    EVIDENCE_ONLY = "evidence_only"
+    ROW_INCONSISTENT = "row_inconsistent"
+    SUPPRESSED_BY_SNAPSHOT = "suppressed_by_snapshot"
+
+
+_EMITTING_OUTCOMES = frozenset({ObservationOutcome.INTERPRETED, ObservationOutcome.PARTIAL})
+
+
+@dataclass(frozen=True)
+class EmittedOffer:
+    """One offer a row emits: its key, its state and the display name seen with it."""
+
+    key: OfferKey
+    state: OfferState
+    display_name: Value
+
+    def __post_init__(self) -> None:
+        _require_type("key", self.key, OfferKey)
+        _require_type("state", self.state, OfferState)
+        _require_type("display_name", self.display_name, Value)
+        from .identity import offer_id
+
+        if self.state.offer_id != offer_id(self.key):
+            raise ValueError("the emitted state does not belong to the emitted key")
+
+
+@dataclass(frozen=True)
+class NormalizedObservation:
+    """C.14: what one row became. ``evidence`` refers to the whole row (R3)."""
+
+    evidence: EvidenceRef
+    policy: PolicyRef | None
+    outcome: ObservationOutcome
+    reason: str | None
+    emitted: tuple[EmittedOffer, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("evidence", self.evidence, EvidenceRef)
+        _require_optional_type("policy", self.policy, PolicyRef)
+        _require_type("outcome", self.outcome, ObservationOutcome)
+        _require_tuple_of("emitted", self.emitted, EmittedOffer)
+        emitting = self.outcome in _EMITTING_OUTCOMES
+        if emitting:
+            if self.reason is not None:
+                raise ValueError(f"a {self.outcome.name} observation carries no reason")
+        else:
+            _require_nonblank("reason", self.reason)
+        if self.evidence.field_path != "$":
+            raise ValueError("an observation's evidence refers to the whole row ('$')")
+        if self.policy is None and self.outcome is not ObservationOutcome.SUPPRESSED_BY_SNAPSHOT:
+            raise ValueError("only a SUPPRESSED_BY_SNAPSHOT observation may lack a policy")
+        if emitting and not self.emitted:
+            raise ValueError(f"a {self.outcome.name} observation emits at least one offer")
+        if not emitting and self.emitted:
+            raise ValueError(f"a {self.outcome.name} observation emits no offer")
+        ids = [item.state.offer_id for item in self.emitted]
+        if len(set(ids)) != len(ids):
+            raise ValueError("emitted offer_ids must be distinct")
+        for item in self.emitted:
+            if item.key.exact_provider_catalog_id != self.evidence.offering_id:
+                raise ValueError("an emitted offer's catalog id must be its row's offering_id (R5)")
+
+
+class SnapshotOutcome(enum.Enum):
+    INTERPRETED = "interpreted"
+    PARTIALLY_INTERPRETED = "partially_interpreted"
+    EVIDENCE_ONLY = "evidence_only"
+    UNSUPPORTED_SOURCE = "unsupported_source"
+    SNAPSHOT_INCONSISTENT = "snapshot_inconsistent"
+
+
+@dataclass(frozen=True)
+class SnapshotInterpretation:
+    """C.14: what one snapshot became, with its rows in ``offering_id`` order."""
+
+    snapshot_id: int
+    policy: PolicyRef | None
+    outcome: SnapshotOutcome
+    unsupported_reason: UnsupportedSourceReason | None
+    inconsistency_reason: SnapshotInconsistencyReason | None
+    observations: tuple[NormalizedObservation, ...]
+
+    def __post_init__(self) -> None:
+        _require_int("snapshot_id", self.snapshot_id)
+        _require_optional_type("policy", self.policy, PolicyRef)
+        _require_type("outcome", self.outcome, SnapshotOutcome)
+        _require_optional_type("unsupported_reason", self.unsupported_reason, UnsupportedSourceReason)
+        _require_optional_type("inconsistency_reason", self.inconsistency_reason, SnapshotInconsistencyReason)
+        _require_tuple_of("observations", self.observations, NormalizedObservation)
+        outcome = self.outcome
+        shape = (self.policy is not None, self.unsupported_reason is not None, self.inconsistency_reason is not None)
+        expected = {SnapshotOutcome.UNSUPPORTED_SOURCE: (False, True, False),
+                    SnapshotOutcome.SNAPSHOT_INCONSISTENT: (True, False, True)}.get(outcome, (True, False, False))
+        if shape != expected:
+            raise ValueError(f"inconsistent {outcome.name} snapshot interpretation")
+        ids = [o.evidence.offering_id for o in self.observations]
+        if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
+            raise ValueError("observations must be in strictly increasing offering_id order")
+        for observation in self.observations:
+            if observation.evidence.snapshot_id != self.snapshot_id:
+                raise ValueError("an observation belongs to another snapshot")
+            if observation.policy != self.policy:
+                raise ValueError("an observation names another policy")
+        outcomes = [o.outcome for o in self.observations]
+        suppressed = ObservationOutcome.SUPPRESSED_BY_SNAPSHOT
+        if outcome in (SnapshotOutcome.UNSUPPORTED_SOURCE, SnapshotOutcome.SNAPSHOT_INCONSISTENT):
+            reason = (self.unsupported_reason or self.inconsistency_reason).name
+            if any(o.outcome is not suppressed or o.reason != reason for o in self.observations):
+                raise ValueError(f"every row of a {outcome.name} snapshot is suppressed with its reason")
+        elif outcome is SnapshotOutcome.EVIDENCE_ONLY:
+            if any(item is not ObservationOutcome.EVIDENCE_ONLY for item in outcomes):
+                raise ValueError("every row of an EVIDENCE_ONLY snapshot is EVIDENCE_ONLY")
+        else:
+            if suppressed in outcomes:
+                raise ValueError(f"no row of a {outcome.name} snapshot is suppressed")
+            defective = ObservationOutcome.ROW_INCONSISTENT in outcomes
+            if defective != (outcome is SnapshotOutcome.PARTIALLY_INTERPRETED):
+                raise ValueError("a snapshot is PARTIALLY_INTERPRETED exactly when a row is ROW_INCONSISTENT")
+
+    @property
+    def affected(self) -> tuple[tuple[EvidenceRef, str], ...]:
+        """The affected refs and reasons: each ROW_INCONSISTENT row, in order."""
+        return tuple((o.evidence, o.reason) for o in self.observations
+                     if o.outcome is ObservationOutcome.ROW_INCONSISTENT)
+
+
+class CloseReason(enum.Enum):
+    OPEN = "open"
+    CONTENT_CHANGED = "content_changed"
+    ABSENT = "absent"
+    TIME_ORDER_RESET = "time_order_reset"
+    UNINTERPRETABLE = "uninterpretable"
+
+
+@dataclass(frozen=True)
+class StateOccurrence:
+    """C.7: one run of one state of one offer, with every supporting observation."""
+
+    offer_id: str
+    occurrence_index: int
+    state: OfferState
+    content_digest: str
+    first_snapshot_id: int
+    first_observed_at: datetime
+    last_snapshot_id: int
+    last_observed_at: datetime
+    presence_episode: int
+    close_reason: CloseReason
+    evidence: tuple[EvidenceRef, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_type("state", self.state, OfferState)
+        _require_type("content_digest", self.content_digest, str)
+        _require_int("first_snapshot_id", self.first_snapshot_id)
+        _require_int("last_snapshot_id", self.last_snapshot_id)
+        _require_int("presence_episode", self.presence_episode)
+        _require_type("close_reason", self.close_reason, CloseReason)
+        _require_tuple_of("evidence", self.evidence, EvidenceRef)
+        _require_aware_time("first_observed_at", self.first_observed_at)
+        _require_aware_time("last_observed_at", self.last_observed_at)
+        if self.offer_id != self.state.offer_id or self.content_digest != self.state.content_digest:
+            raise ValueError("offer_id and content_digest must be those of the state")
+        if self.occurrence_index < 0:
+            raise ValueError("occurrence_index must be >= 0")
+        if not 0 <= self.presence_episode <= self.occurrence_index:
+            raise ValueError("presence_episode must be between 0 and occurrence_index")
+        if not self.evidence:
+            raise ValueError("an occurrence needs at least one supporting observation")
+        row = (self.evidence[0].snapshot_provider, self.evidence[0].offering_id)
+        for ref in self.evidence:
+            if ref.field_path != "$":
+                raise ValueError("an occurrence's evidence refers to whole rows ('$')")
+            if (ref.snapshot_provider, ref.offering_id) != row:
+                raise ValueError("an occurrence's evidence comes from one row of one provider")
+        snapshot_ids = [ref.snapshot_id for ref in self.evidence]
+        if len(set(snapshot_ids)) != len(snapshot_ids):
+            raise ValueError("an occurrence's snapshots do not repeat")
+        times = [ref.observed_at for ref in self.evidence]
+        if any(later <= earlier for earlier, later in zip(times, times[1:])):
+            raise ValueError("an occurrence's observed_at strictly increases")
+        first, last = self.evidence[0], self.evidence[-1]
+        if (self.first_snapshot_id, self.first_observed_at) != (first.snapshot_id, first.observed_at) \
+                or (self.last_snapshot_id, self.last_observed_at) != (last.snapshot_id, last.observed_at):
+            raise ValueError("first_* and last_* must be those of the first and last evidence ref")
+
+
+_SAME_EPISODE = frozenset({CloseReason.CONTENT_CHANGED, CloseReason.TIME_ORDER_RESET})
+
+
+@dataclass(frozen=True)
+class Offer:
+    """C.7 as amended (R2): the offer's occurrences and its presence in the latest snapshot."""
+
+    offer_key: OfferKey
+    offer_id: str
+    model_ref: ModelRef
+    occurrences: tuple[StateOccurrence, ...]
+    presence: Presence
+
+    def __post_init__(self) -> None:
+        _require_type("offer_key", self.offer_key, OfferKey)
+        _require_type("offer_id", self.offer_id, str)
+        _require_type("model_ref", self.model_ref, ModelRef)
+        _require_tuple_of("occurrences", self.occurrences, StateOccurrence)
+        _require_type("presence", self.presence, Presence)
+        from .identity import offer_id
+
+        key, model = self.offer_key, self.model_ref
+        if self.offer_id != offer_id(key):
+            raise ValueError("offer_id does not match offer_key")
+        if (model.seller_id, model.commercial_channel_id, model.exact_provider_catalog_id) != \
+                (key.seller_id, key.commercial_channel_id, key.exact_provider_catalog_id):
+            raise ValueError("model_ref must name the key's seller, channel and catalog id")
+        if not self.occurrences:
+            raise ValueError("an offer has at least one occurrence")
+        for index, item in enumerate(self.occurrences):
+            if item.offer_id != self.offer_id:
+                raise ValueError("an occurrence belongs to another offer")
+            if item.occurrence_index != index:
+                raise ValueError("occurrences are indexed 0, 1, 2… in order")
+        if self.occurrences[0].presence_episode != 0:
+            raise ValueError("the first occurrence is in presence episode 0")
+        for earlier, later in zip(self.occurrences, self.occurrences[1:]):
+            if earlier.close_reason is CloseReason.OPEN:
+                raise ValueError("only the last occurrence may be OPEN")
+            step = 0 if earlier.close_reason in _SAME_EPISODE else 1
+            if later.presence_episode != earlier.presence_episode + step:
+                raise ValueError(f"wrong presence episode after {earlier.close_reason.name}")
+            if earlier.close_reason is CloseReason.CONTENT_CHANGED \
+                    and later.content_digest == earlier.content_digest:
+                raise ValueError("a CONTENT_CHANGED occurrence is followed by different content")
+        last = self.occurrences[-1]
+        if last.close_reason in _SAME_EPISODE:
+            raise ValueError(f"the last occurrence cannot be closed {last.close_reason.name}")
+        if (last.close_reason is CloseReason.OPEN) != (self.presence is Presence.PRESENT):
+            raise ValueError("the last occurrence is OPEN exactly when the offer is PRESENT")
+
+    @property
+    def last_known_occurrence(self) -> StateOccurrence:
+        return self.occurrences[-1]
