@@ -21,7 +21,8 @@ from model_price_watcher.offers import interpret
 from model_price_watcher.offers.canonical import digest, encode_tagged
 from model_price_watcher.offers.identity import build_offer_state, offer_id
 from model_price_watcher.offers.interpret import (
-    evaluate_offer, evaluation_digest, evaluation_tree, semantic_digest, semantic_tree,
+    InterpretationReport, evaluate_offer, evaluation_digest, evaluation_tree, input_digest, interpret_frames,
+    interpret_with, production_policies, semantic_digest, semantic_tree,
 )
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, CommercialRole, CurrentStatus, Dimension,
@@ -385,3 +386,157 @@ class EvaluationDigestTests(unittest.TestCase):
             with self.assertRaises(ValueError): function("s" * 64, datetime(2026, 11, 1), items)
             with self.assertRaises(TypeError): function("s" * 64, T0, list(items))
             with self.assertRaises(TypeError): function(None, T0, items)
+
+
+# ---------------------------------------------------------------------------
+# The report and the pure entry points (C.15, D.2)
+
+def history():
+    return {"fictional": (snap(1, {"a": "0.10", "b": "0.20"}), snap(2, {"a": "0.30", "b": {"defect": True}})),
+            "other": (snap(7, {"z": {"ends": [end(9)]}}, provider="other"),), "never": ()}
+
+
+class ReportTests(unittest.TestCase):
+    def test_report_fields(self):
+        frames, now = history(), T0 + 7 * DAY + HOUR
+        result = report(frames, now)
+        self.assertIs(type(result), InterpretationReport)
+        self.assertEqual((result.identity_scheme, result.manifest, result.evaluated_at),
+                         ("mpw-offer-identity-v1", MANIFEST, now))
+        self.assertEqual(result.manifest_digest, manifest_digest(MANIFEST))
+        self.assertEqual(result.input_digest, input_digest(frames))
+        self.assertEqual([r.provider for r in result.reductions], ["fictional", "never", "other"])
+        self.assertEqual(result.reductions[0], reduce(*frames["fictional"]))
+        self.assertEqual(result.reductions[1], Reduction("never", (), ()))
+        self.assertEqual(result.semantic_digest,
+                         semantic_digest(result.manifest_digest, result.input_digest, result.reductions))
+        self.assertEqual(result.evaluation_digest,
+                         evaluation_digest(result.semantic_digest, now, result.evaluations))
+        ids = [offer.offer_id for offer in result.offers]
+        self.assertEqual((len(ids), ids), (3, sorted(ids)))                      # D.7, across providers
+        self.assertEqual(result.evaluations, tuple(evaluate_offer(offer, now) for offer in result.offers))
+        by_id = {o.offer_key.exact_provider_catalog_id: e for o, e in zip(result.offers, result.evaluations)}
+        self.assertEqual(by_id["a"].status, CurrentStatus(False, R.STALE, (R.STALE,)))
+        self.assertEqual(by_id["b"].status, CurrentStatus(False, R.LATEST_ROW_INCONSISTENT,
+                                                          (R.LATEST_ROW_INCONSISTENT,)))   # IS-4: no fallback
+        self.assertEqual(by_id["z"].status, CurrentStatus(True, None, ()))
+        later = report(frames, T0 + 8 * DAY)                                     # facts are those at ``now``
+        self.assertEqual([e.status for e in later.evaluations if e.presence is P.PRESENT],
+                         [CurrentStatus(False, R.STALE, (R.STALE,))] * 2)
+
+    def test_pf15_same_inputs_at_another_now(self):
+        early, late = report(history(), T0 + 7 * DAY), report(history(), T0 + 7 * DAY + US)
+        self.assertEqual(early.semantic_digest, late.semantic_digest)
+        self.assertNotEqual(early.evaluation_digest, late.evaluation_digest)
+        self.assertEqual((early.input_digest, early.manifest_digest, early.reductions),
+                         (late.input_digest, late.manifest_digest, late.reductions))
+
+    def test_pf5_arrangement_and_decimal_context(self):
+        frames, now = history(), T0 + 8 * DAY
+        expected = report(frames, now)
+        shuffler = random.Random(3)
+        for _ in range(4):
+            mixed = {name: tuple(SnapshotFrame(f.snapshot, tuple(shuffler.sample(f.observations, len(f.observations))))
+                                 for f in shuffler.sample(frames[name], len(frames[name])))
+                     for name in shuffler.sample(sorted(frames), len(frames))}
+            self.assertEqual(report(mixed, now), expected)
+        with localcontext() as context:
+            context.prec = 1
+            self.assertEqual(report(frames, now), expected)
+        self.assertEqual((expected.semantic_digest, expected.evaluation_digest),
+                         (report(frames, now).semantic_digest, report(frames, now).evaluation_digest))
+
+    def test_hi3_hi4_latest_snapshot_at_now(self):
+        base = snap(1, {"a": "0.10"})
+        for latest, reason in [(snap(2), R.ABSENT_FROM_LATEST),
+                               (snap(2, {"a": "0.10"}, extra={"note": "x"}), R.LATEST_SNAPSHOT_UNSUPPORTED)]:
+            result = report({"fictional": (base, latest)})
+            self.assertEqual([e.status for e in result.evaluations], [CurrentStatus(False, reason, (reason,))])
+        self.assertNotEqual(report({"fictional": (base,)}, T0 + 2 * DAY).input_digest,
+                            report({"fictional": (base, snap(2))}).input_digest)
+
+    def test_tp7_now(self):
+        frames = history()                                                       # latest completion: T0 + 7 days
+        for now in (datetime(2026, 12, 1), T0 + 7 * DAY - US, T0, "2026-12-01"):
+            with self.subTest(now=now), self.assertRaises(ValueError): report(frames, now)
+        self.assertEqual(report(frames, T0 + 7 * DAY).evaluated_at, T0 + 7 * DAY)
+        self.assertEqual(report({}, T0 - 365 * DAY).evaluations, ())             # nothing read, nothing to precede
+        with self.assertRaises(ValueError): report({}, datetime(2026, 12, 1))
+
+    def test_input_faults_surface_before_any_policy_runs(self):                  # carried from U3b
+        calls = []
+
+        def counting(snapshot, row):
+            calls.append(row.offering_id)
+            return fictional(snapshot, row)
+        bad = {"fictional": (snap(1, {"a": "0.10"}), snap(2, {"a": {"note": 1.5}}))}
+        with self.assertRaises(TypeError):
+            interpret_with(MANIFEST, {REF: counting, EVIDENCE_REF: evidence_only}, bad, now=T0 + 2 * DAY)
+        self.assertEqual(calls, [])
+        for frames in ([("fictional", ())], {"fictional": [snap(1)]}, {5: ()}):
+            with self.assertRaises(TypeError): report(frames, T0 + DAY)
+        with self.assertRaises(ValueError): report({"other": (snap(1),)}, T0 + DAY)
+
+    def test_two_providers_yielding_one_offer(self):                             # R18
+        same = {"fictional": (snap(1, {"a": "0.10"}),),
+                "other": (snap(2, {"a": {"seller": "fictional"}}, provider="other"),)}
+        with self.assertRaises(PolicyContractError): report(same)
+        apart = {"fictional": same["fictional"], "other": (snap(2, {"a": "0.10"}, provider="other"),)}
+        self.assertEqual(len(report(apart).offers), 2)
+
+    def test_errors_from_reduction_propagate(self):
+        with self.assertRaises(MissingPolicyError):
+            interpret_with(MANIFEST, {}, {"fictional": (snap(1, {"a": "0.10"}),)}, now=T0 + DAY)
+        with self.assertRaises(TypeError): interpret_with("manifest", POLICIES, {}, now=T0)
+        with self.assertRaises(TypeError): interpret_with(MANIFEST, [], {"fictional": ()}, now=T0)
+
+    def test_inputs_are_not_mutated(self):
+        frames = history()
+        before = copy.deepcopy(frames)
+        report(frames, T0 + 8 * DAY)
+        self.assertEqual(frames, before)
+
+    def test_report_record_rules(self):
+        good = report(history(), T0 + 8 * DAY)
+        for changes in [dict(identity_scheme="mpw-offer-identity-v2"), dict(evaluated_at=datetime(2026, 12, 1)),
+                        dict(evaluations=good.evaluations[:-1]), dict(evaluations=tuple(reversed(good.evaluations))),
+                        dict(reductions=tuple(reversed(good.reductions))), dict(reductions=good.reductions[1:])]:
+            with self.subTest(changes=repr(changes)[:60]), self.assertRaises(ValueError):
+                dataclasses.replace(good, **changes)
+        for changes in [dict(manifest="manifest"), dict(semantic_digest=None), dict(reductions=list(good.reductions)),
+                        dict(evaluations=list(good.evaluations)), dict(input_digest=5)]:
+            with self.subTest(changes=repr(changes)[:60]), self.assertRaises(TypeError):
+                dataclasses.replace(good, **changes)
+
+
+class ProductionEntryPointTests(unittest.TestCase):
+    def test_production_policies(self):
+        code = production_policies()
+        self.assertIs(type(code), dict)
+        self.assertEqual(code, {ci_v2.POLICY: ci_v2.interpret_row})
+        for ref in code:
+            declaration_for(POLICY_MANIFEST, ref)
+        code.clear()
+        self.assertEqual(len(production_policies()), 1)                          # a fresh dict each time
+
+    def test_interpret_frames_uses_the_production_manifest(self):
+        frames = {legacy.STREAM_ID: (ci_frame(1, "a", "b"), ci_frame(2, "a")),
+                  "deepinfra": (snap(3, provider="deepinfra"),)}
+        result = interpret_frames(frames, now=T0 + 3 * DAY)
+        self.assertEqual(result, interpret_with(POLICY_MANIFEST, production_policies(), frames, now=T0 + 3 * DAY))
+        self.assertIs(result.manifest, POLICY_MANIFEST)
+        self.assertEqual(result.manifest_digest, manifest_digest(POLICY_MANIFEST))
+        ci, other = sorted(result.reductions, key=lambda r: r.provider == "deepinfra")
+        self.assertEqual([s.outcome for s in ci.snapshots], [SO.EVIDENCE_ONLY, SO.EVIDENCE_ONLY])
+        self.assertEqual([s.outcome for s in other.snapshots], [SO.UNSUPPORTED_SOURCE])
+        self.assertEqual((result.offers, result.evaluations), ((), ()))
+
+    def test_policies_without_code_fail_loudly(self):                            # R6, until U4 and U5
+        at = T0 + DAY
+        source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
+                                {"acquisition_contract": "openrouter-models-v1", "total_count": Decimal("1")})
+        row = ObservationRecord(1, "example/model", at, Decimal("0.1"), None, {}, {"id": "example/model"}, None)
+        frames = {"openrouter": (SnapshotFrame(SnapshotRecord(1, "openrouter", at, at, source), (row,)),)}
+        with self.assertRaises(MissingPolicyError): interpret_frames(frames, now=at)
+        v1 = ci_frame(1, "a", source=SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA)))
+        with self.assertRaises(MissingPolicyError): interpret_frames({legacy.STREAM_ID: (v1,)}, now=at)

@@ -9,6 +9,7 @@ so a long history is never held in tree form (H9).
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
@@ -22,6 +23,8 @@ from .model import (
     IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, Offer,
     OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
 )
+from .policies import ci_v2
+from .registry import POLICY_MANIFEST, Manifest, manifest_digest
 from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
 from .values import EvidenceRef, known
 
@@ -385,3 +388,95 @@ def evaluation_tree(semantic_fingerprint: str, evaluated_at: datetime, evaluatio
 def evaluation_digest(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple) -> str:
     """``digest("mpw-evaluation-v1", evaluation_tree(...))``. Small, so not streamed."""
     return digest(_EVALUATION_PREFIX, evaluation_tree(semantic_fingerprint, evaluated_at, evaluations))
+
+
+# ---------------------------------------------------------------------------
+# The report and the pure entry points (§C.15, §D.2, §D.6; T10–T13).
+
+@dataclass(frozen=True)
+class InterpretationReport:
+    """What U3 produces from one set of inputs at one ``now`` (T11). Classifications, qualifications,
+    changes and deal candidates join in U6."""
+
+    identity_scheme: str
+    manifest: Manifest
+    manifest_digest: str
+    input_digest: str
+    semantic_digest: str
+    evaluation_digest: str
+    evaluated_at: datetime
+    reductions: tuple
+    evaluations: tuple[OfferEvaluation, ...]
+
+    def __post_init__(self) -> None:
+        from .reduce import Reduction                                        # T15
+
+        _require_type("identity_scheme", self.identity_scheme, str)
+        _require_type("manifest", self.manifest, Manifest)
+        for name in ("manifest_digest", "input_digest", "semantic_digest", "evaluation_digest"):
+            _require_type(name, getattr(self, name), str)
+        _require_type("reductions", self.reductions, tuple)
+        for reduction in self.reductions:
+            _require_type("reduction", reduction, Reduction)
+        _require_type("evaluations", self.evaluations, tuple)
+        for evaluation in self.evaluations:
+            _require_type("evaluation", evaluation, OfferEvaluation)
+        if self.identity_scheme != IDENTITY_SCHEME:
+            raise ValueError(f"identity_scheme must be {IDENTITY_SCHEME!r}")
+        _require_aware("evaluated_at", self.evaluated_at)
+        names = [reduction.provider for reduction in self.reductions]
+        if any(later <= earlier for earlier, later in zip(names, names[1:])):
+            raise ValueError("reductions must be in strictly increasing provider order")
+        ids = [evaluation.offer_id for evaluation in self.evaluations]
+        if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
+            raise ValueError("evaluations must be in strictly increasing offer_id order")
+        if ids != [offer.offer_id for offer in self.offers]:
+            raise ValueError("there is exactly one evaluation for each offer")
+
+    @property
+    def offers(self) -> tuple[Offer, ...]:
+        """Every offer of every reduction, in offer_id order."""
+        return tuple(sorted((offer for reduction in self.reductions for offer in reduction.offers),
+                            key=lambda offer: offer.offer_id))
+
+
+def production_policies() -> dict:
+    """The policies that have code, as a new dict on every call (T1). CI v2 only, until U4 and U5."""
+    return {ci_v2.POLICY: ci_v2.interpret_row}
+
+
+def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict, *,
+                   now: datetime) -> InterpretationReport:
+    """The pure core: interpret every provider's history under ``manifest`` and ``policies`` and
+    evaluate every offer at ``now`` (T10, T12). Reads no storage and no clock."""
+    from .reduce import PolicyContractError, reduce_history                  # T15
+
+    _require_type("manifest", manifest, Manifest)
+    require_now(now)
+    input_fingerprint = input_digest(frames_by_provider)            # validates every frame and all evidence
+    completions = [frame.snapshot.completed_at for frames in frames_by_provider.values() for frame in frames]
+    if completions:
+        require_now(now, not_before=max(completions))
+    reductions = tuple(reduce_history(manifest, policies, name, frames_by_provider[name])
+                       for name in sorted(frames_by_provider))
+    owners: dict[str, str] = {}
+    for reduction in reductions:
+        for offer in reduction.offers:
+            if offer.offer_id in owners:
+                raise PolicyContractError(f"offer {offer.offer_id} is yielded by providers "
+                                          f"{owners[offer.offer_id]!r} and {reduction.provider!r}")
+            owners[offer.offer_id] = reduction.provider
+    offers = sorted((offer for reduction in reductions for offer in reduction.offers),
+                    key=lambda offer: offer.offer_id)
+    evaluations = tuple(evaluate_offer(offer, now) for offer in offers)
+    manifest_fingerprint = manifest_digest(manifest)
+    semantic_fingerprint = semantic_digest(manifest_fingerprint, input_fingerprint, reductions)
+    evaluation_fingerprint = evaluation_digest(semantic_fingerprint, now, evaluations)
+    return InterpretationReport(IDENTITY_SCHEME, manifest, manifest_fingerprint, input_fingerprint,
+                                semantic_fingerprint, evaluation_fingerprint, now, reductions, evaluations)
+
+
+def interpret_frames(frames_by_provider: dict, *, now: datetime) -> InterpretationReport:
+    """The production entry point over frames already read: the pinned manifest and the policies that
+    have code (§D.2, §D.6). Superseded policy versions are not selectable."""
+    return interpret_with(POLICY_MANIFEST, production_policies(), frames_by_provider, now=now)
