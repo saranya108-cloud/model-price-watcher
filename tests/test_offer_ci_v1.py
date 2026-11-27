@@ -3,20 +3,25 @@
 
 import dataclasses
 import json
+import random
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
+from unittest import mock
 
+from model_price_watcher import advertised_detection
 from model_price_watcher import legacy_cheaper_inference as legacy
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import SourceMetadata
+from model_price_watcher.offers import changes_ci_v1
 from model_price_watcher.offers.canonical import digest, encode_tagged
 from model_price_watcher.offers.identity import content_tree, offer_id
 from model_price_watcher.offers.interpret import interpret_with
 from model_price_watcher.offers.model import (
-    IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, CloseReason, CommercialRole, Condition,
-    Dimension, DimensionKind, NotCurrentReason, ObservationOutcome, OfferKey, Presence, SnapshotOutcome,
-    TimeRestriction,
+    IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, ChangeAggregate, ChangeDirection, CloseReason,
+    CommercialRole, Condition, Dimension, DimensionChange, DimensionKind, LegacyClearReason, LegacyEvent,
+    NotCurrentReason, ObservationOutcome, ObservedPriceChange, OfferKey, PercentageStatus, Presence,
+    SnapshotOutcome, TimeRestriction,
 )
 from model_price_watcher.offers.policies import ci_v1 as policy
 from model_price_watcher.offers.policies import ci_v2
@@ -486,6 +491,301 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([len(o.occurrences) for o in result.offers], [1, 2])
         self.assertEqual(result, reduce(*frames))
 
+
+# ---------------------------------------------------------------------------
+# The legacy event projection (AM-12; PR-2, PR-11 to PR-15)
+
+def project(*frames):
+    return changes_ci_v1.project(tuple(frames), reduce(*frames))
+
+
+def lives(changes):
+    return [(c.from_snapshot_id, c.to_snapshot_id, c.legacy.active_through_snapshot_id, c.legacy.cleared_by)
+            for c in changes]
+
+
+def history(rng, length):
+    """A random valid stream history: v1 and v2 snapshots, empty snapshots, absent rows, rows without a
+    quote, unknown components, basis changes, uninterpreted-field changes and overlapping snapshots."""
+    frames = []
+    for n in range(1, length + 1):
+        rows = {}
+        for name in "ABC":
+            if rng.random() < 0.08:
+                continue
+            spec = dict(input_per_million=rng.choice(["1", "1", "0.5", "0.5", "0.25", "0", "2", "x"]),
+                        output_per_million=rng.choice(["2", "2", "2", "1", "0", "x"]))
+            roll = rng.random()
+            if roll < 0.08:
+                spec["discount_percent"] = rng.choice(["10", "20"])
+            elif roll < 0.14:
+                spec["context_length"] = rng.choice([1000, 2000])
+            elif roll < 0.18:
+                spec["model_type"] = "image"
+            elif roll < 0.24:
+                spec["available_until"] = rng.choice([None, "2027-01-01"])
+            rows[name] = spec
+        if rng.random() < 0.05:
+            rows = {}
+        frames.append(frame(n, rows, source=V2 if rng.random() < 0.08 else V1, overlap=rng.random() < 0.06))
+    return tuple(frames)
+
+
+L = LegacyClearReason
+
+
+class LegacyProjectionTests(unittest.TestCase):
+    def test_pr11_one_change_per_decrease_and_its_life_advances(self):
+        first = (frame(1), frame(2, **HALF))
+        (made,) = project(*first)
+        offer = reduce(*first).offers[0]
+        self.assertEqual(made, ObservedPriceChange(
+            offer.offer_id, 0, 1, 1, 2, T0 + 2 * DAY,
+            (DimensionChange(IN, Decimal("1"), Decimal("0.5"), ChangeDirection.DECREASE, Decimal("50"),
+                             PercentageStatus.EXACT),
+             DimensionChange(OUT, Decimal("2"), Decimal("2"), ChangeDirection.UNCHANGED, Decimal("0"),
+                             PercentageStatus.EXACT)),
+            ChangeAggregate.DECREASE, False, LegacyEvent(2, None)))
+        longer = first + (frame(3, **HALF), frame(4, **HALF))
+        self.assertEqual(project(*longer), (dataclasses.replace(made, legacy=LegacyEvent(4, None)),))
+        self.assertEqual(changes_ci_v1.current_events(project(*longer)), project(*longer))     # AM-12 §4
+        self.assertEqual(project(frame(1)), ())
+        self.assertEqual(project(), ())
+        self.assertEqual(project(frame(1), frame(2), frame(3, input_per_million="3")), ())
+        self.assertEqual(project(frame(1, input_per_million="1.250000"), frame(2, input_per_million="1.25"),
+                                 frame(3, input_per_million="1.25", discount_percent="0.0")), ())
+
+    def test_pr12_what_clears_an_event(self):
+        base = (frame(1), frame(2, **HALF))
+        cases = [(frame(3, input_per_million="0.75"), L.INCREASE),
+                 (frame(3, input_per_million="0.25", output_per_million="3"), L.MIXED),
+                 (frame(3, {}), L.ABSENCE), (frame(3, {"B": {}}), L.ABSENCE),
+                 (frame(3, context_length=1000, **HALF), L.BASIS_CHANGED),
+                 (frame(3, model_type="image", **HALF), L.QUOTE_UNSUPPORTED),
+                 (frame(3, source=V2, **HALF), L.QUOTE_UNSUPPORTED),
+                 (frame(3, overlap=True, **HALF), L.TIME_ORDER_RESET),
+                 (frame(3, input_per_million="x"), L.UNKNOWN_COMPONENT),
+                 (frame(3, input_per_million="x", output_per_million="x"), L.UNKNOWN_COMPONENT)]
+        for third, reason in cases:
+            with self.subTest(reason=reason, source=third.snapshot.source.metadata["source_contract"]):
+                (made,) = project(*base, third)
+                self.assertEqual(lives((made,)), [(1, 2, 2, reason)])
+                self.assertEqual(changes_ci_v1.current_events((made,)), ())
+                (still,) = project(*base, third, frame(4), frame(5))
+                self.assertEqual(lives((still,)), [(1, 2, 2, reason)])               # it stays cleared
+
+    def test_a_second_decrease_replaces_the_first(self):
+        made = project(frame(1), frame(2, **HALF), frame(3, **HALF), frame(4, input_per_million="0.25"),
+                       frame(5, input_per_million="0.25", output_per_million="1"))
+        self.assertEqual(lives(made), [(1, 2, 3, L.DECREASE), (3, 4, 4, L.DECREASE), (4, 5, 5, None)])
+        self.assertEqual([(c.from_occurrence, c.to_occurrence) for c in made], [(0, 1), (1, 2), (2, 3)])
+        self.assertEqual([c.dimension_changes[1].direction for c in made],
+                         [ChangeDirection.UNCHANGED, ChangeDirection.UNCHANGED, ChangeDirection.DECREASE])
+        self.assertEqual(changes_ci_v1.current_events(made), made[2:])
+
+    def test_a_return_after_a_barrier_starts_a_fresh_baseline(self):
+        made = project(frame(1), frame(2, **HALF), frame(3, source=V2, **HALF), frame(4, **HALF),
+                       frame(5, input_per_million="0.25"), frame(6, {}), frame(7, input_per_million="0.1"),
+                       frame(8, input_per_million="0.05"))
+        self.assertEqual(lives(made), [(1, 2, 2, L.QUOTE_UNSUPPORTED), (4, 5, 5, L.ABSENCE), (7, 8, 8, None)])
+        self.assertEqual([(c.from_occurrence, c.to_occurrence) for c in made], [(0, 1), (2, 3), (4, 5)])
+
+    def test_each_offering_has_its_own_events(self):
+        frames = (frame(1, {"Y": {}, "X": {}, "Z": {}}),
+                  frame(2, {"Y": HALF, "X": {}, "Z": {"output_per_million": "1"}}),
+                  frame(3, {"Y": HALF, "X": HALF}))
+        made = project(*frames)
+        ids = {name: offer_id(policy.offer_key(name)) for name in "XYZ"}
+        self.assertGreater(ids["X"], ids["Y"])                                        # not the order of the names
+        self.assertGreater(ids["Y"], ids["Z"])
+        self.assertEqual([(c.offer_id, c.to_snapshot_id, c.legacy.active_through_snapshot_id, c.legacy.cleared_by)
+                          for c in made],
+                         [(ids["Z"], 2, 2, L.ABSENCE), (ids["Y"], 2, 3, None), (ids["X"], 3, 3, None)])
+        self.assertEqual([item[0] for item in changes_ci_v1.legacy_events(frames)], ["X", "Y", "Z"])
+        self.assertEqual(changes_ci_v1.current_events(made), made[1:])
+        self.assertEqual(changes_ci_v1.current_events((dataclasses.replace(made[1], legacy=None), made[2])),
+                         made[2:])                                                    # not a legacy event at all
+
+    def test_context_changed_is_about_everything_but_the_amounts(self):
+        plain = project(frame(1), frame(2, **HALF))
+        self.assertEqual([c.context_changed for c in plain], [False])
+        for changes in (dict(discount_percent="50"), dict(cache_read_per_million="0.1"),
+                        dict(reference_input_per_million="1")):
+            (made,) = project(frame(1), frame(2, **dict(HALF, **changes)))
+            self.assertIs(made.context_changed, True, changes)
+            self.assertEqual(dataclasses.replace(made, context_changed=False), plain[0])
+        (same,) = project(frame(1, discount_percent="50"), frame(2, discount_percent="50", **HALF))
+        self.assertIs(same.context_changed, False)
+        (logo,) = project(frame(1), frame(2, logo_url="https://x.example/a.png", **HALF))
+        self.assertIs(logo.context_changed, False)
+
+    def test_a_zero_base_and_a_rounded_percentage_are_carried_as_the_legacy_code_gives_them(self):
+        (made,) = project(frame(1, output_per_million="0"), frame(2, output_per_million="0", **HALF))
+        self.assertEqual(made.dimension_changes[1], DimensionChange(
+            OUT, Decimal("0"), Decimal("0"), ChangeDirection.UNCHANGED, None, PercentageStatus.ZERO_BASE))
+        (third,) = project(frame(1, input_per_million="3"), frame(2, input_per_million="2"))
+        expected = advertised_detection.analyze_advertised_history(
+            (frame(1, input_per_million="3"), frame(2, input_per_million="2")), now=T0 + 2 * DAY
+        ).offerings[0].decrease_event.input
+        self.assertIs(third.dimension_changes[0].percentage_status, PercentageStatus.ROUNDED)
+        self.assertEqual(third.dimension_changes[0].percentage, expected.percentage)
+        (to_zero,) = project(frame(1), frame(2, input_per_million="0"))
+        self.assertEqual((to_zero.dimension_changes[0].current, to_zero.dimension_changes[0].percentage),
+                         (Decimal("0"), Decimal("100")))
+
+    def test_ambient_decimal_context_does_not_matter(self):
+        frames = (frame(1), frame(2, input_per_million="0.3333333333"))
+        expected = project(*frames)
+        self.assertEqual(len(expected), 1)
+        with localcontext() as context:
+            context.prec = 2
+            self.assertEqual(project(*frames), expected)
+
+    def test_pr13_every_frame_reaches_the_legacy_analysis_unfiltered(self):         # AM-12 §2
+        frames = (frame(1), frame(2, {}), frame(3, source=V2), frame(4, {}, source=V2), frame(5, model_type="image"),
+                  frame(6), frame(7, **HALF))
+        seen = []
+        real = advertised_detection.analyze_advertised_history
+
+        def recording(history, *, now):
+            seen.append((history, now))
+            return real(history, now=now)
+        with mock.patch.object(changes_ci_v1, "analyze_advertised_history", recording):
+            made = project(*frames)
+        self.assertEqual(seen, [(frames[:count], frames[count - 1].snapshot.completed_at) for count in range(1, 8)])
+        self.assertEqual(lives(made), [(6, 7, 7, None)])
+        reduction = reduce(*frames)
+        self.assertEqual(runs(reduction.offers[0]), [(1, 1, CR.ABSENT, 0), (6, 6, CR.CONTENT_CHANGED, 1),
+                                                     (7, 7, CR.OPEN, 1)])               # the barriers are present
+        self.assertEqual(changes_ci_v1.prefix_reports(frames),
+                         tuple(real(frames[:count], now=frames[count - 1].snapshot.completed_at)
+                               for count in range(1, 8)))
+        self.assertEqual(changes_ci_v1.prefix_reports(()), ())
+        with self.assertRaises(TypeError): changes_ci_v1.prefix_reports(list(frames))
+
+    def test_pr2_changes_equal_the_deduplicated_legacy_prefix_events(self):         # AM-12 §2–§3, §6
+        rng = random.Random(12)
+        total = 0
+        reasons = set()
+        for _ in range(40):
+            frames = history(rng, rng.randint(1, 9))
+            reduction = reduce(*frames)
+            made = changes_ci_v1.project(frames, reduction)
+            offers = {offer.offer_id: offer for offer in reduction.offers}
+            position = {f.snapshot.id: index for index, f in enumerate(frames)}
+            total += len(made)
+            reasons |= {c.legacy.cleared_by for c in made}
+            for count in range(1, len(frames) + 1):
+                legacy_report = advertised_detection.analyze_advertised_history(
+                    frames[:count], now=frames[count - 1].snapshot.completed_at)
+                expected = {}
+                for item in legacy_report.offerings:
+                    event = item.decrease_event
+                    if event is not None:
+                        expected[offer_id(policy.offer_key(item.offering_id))] = (
+                            event.previous_snapshot_id, event.current_snapshot_id, event.observed_at,
+                            event.previous_quote.input_usd_per_million, event.current_quote.input_usd_per_million,
+                            event.previous_quote.output_usd_per_million, event.current_quote.output_usd_per_million,
+                            event.input.percentage, event.output.percentage)
+                carried = {c.offer_id: (c.from_snapshot_id, c.to_snapshot_id, c.observed_at,
+                                        c.dimension_changes[0].previous, c.dimension_changes[0].current,
+                                        c.dimension_changes[1].previous, c.dimension_changes[1].current,
+                                        c.dimension_changes[0].percentage, c.dimension_changes[1].percentage)
+                           for c in made
+                           if position[c.to_snapshot_id] < count <= position[c.legacy.active_through_snapshot_id] + 1}
+                self.assertEqual(carried, expected)
+                self.assertEqual(changes_ci_v1.project(frames[:count], reduce(*frames[:count])),
+                                 tuple(self.clipped(c, frames, count) for c in made if position[c.to_snapshot_id] < count))
+            for item in made:                                                        # the mapping to occurrences
+                before = offers[item.offer_id].occurrences[item.from_occurrence]
+                after = offers[item.offer_id].occurrences[item.to_occurrence]
+                self.assertEqual((before.last_snapshot_id, before.close_reason, after.first_snapshot_id,
+                                  after.first_observed_at, after.presence_episode),
+                                 (item.from_snapshot_id, CR.CONTENT_CHANGED, item.to_snapshot_id, item.observed_at,
+                                  before.presence_episode))
+                self.assertEqual({d.dimension: known(d.previous) for d in item.dimension_changes},
+                                 amounts(before.state))
+                self.assertEqual({d.dimension: known(d.current) for d in item.dimension_changes},
+                                 amounts(after.state))
+                self.assertIn(item.legacy.active_through_snapshot_id, [ref.snapshot_id for ref in after.evidence])
+        self.assertGreater(total, 30)
+        self.assertEqual(reasons, set(L) | {None})
+
+    def clipped(self, item, frames, count):
+        """``item`` as the history of the first ``count`` frames shows it."""
+        position = {f.snapshot.id: index for index, f in enumerate(frames)}
+        if position[item.legacy.active_through_snapshot_id] + 1 < count:
+            return item
+        if position[item.legacy.active_through_snapshot_id] + 1 == count:
+            return dataclasses.replace(item, legacy=LegacyEvent(item.legacy.active_through_snapshot_id, None))
+        return dataclasses.replace(item, legacy=LegacyEvent(frames[count - 1].snapshot.id, None))
+
+    def test_v2_only_histories_have_no_legacy_events(self):                          # the basis of C40
+        rng = random.Random(3)
+        for _ in range(20):
+            frames = tuple(frame(n, {name: dict(input_per_million=rng.choice(["1", "0.5", "0"]))
+                                     for name in "AB" if rng.random() < 0.8}, source=V2)
+                           for n in range(1, rng.randint(2, 7)))
+            for item in changes_ci_v1.prefix_reports(frames):
+                self.assertEqual([o.decrease_event for o in item.offerings], [None] * len(item.offerings))
+            self.assertEqual(project(*frames), ())
+
+    def test_a_history_the_legacy_analysis_rejects_raises_its_error(self):          # C34
+        good = frame(1)
+        row = good.observations[0]
+        forged = SnapshotFrame(good.snapshot, (dataclasses.replace(
+            row, advertised_quote=dataclasses.replace(row.advertised_quote, input_usd_per_million=Decimal("9"))),))
+        self.assertEqual(len(reduce(forged).offers), 1)                              # the reducer alone accepts it
+        with self.assertRaises(ValueError): project(forged)
+        late = dataclasses.replace(frame(2).snapshot, started_at=T0 + 3 * DAY)
+        with self.assertRaises(ValueError): project(frame(1), SnapshotFrame(late, frame(2).observations))
+
+    def test_a_reduction_of_another_history_is_refused(self):
+        frames = (frame(1), frame(2, **HALF))
+        between = frame(9, {})
+        between = SnapshotFrame(dataclasses.replace(between.snapshot, started_at=T0 + 36 * HOUR,
+                                                    completed_at=T0 + 36 * HOUR), ())
+        for other in (reduce(), reduce(frame(1)), reduce(frame(1), frame(2)), reduce(frame(2, **HALF)),
+                      reduce(frame(0), frame(2, **HALF)),                           # it follows another snapshot
+                      reduce(frame(1), between, frame(2, **HALF)),                  # a second presence episode
+                      reduce(frame(1, {"B": {}}), frame(2, {"B": HALF})),
+                      reduce(frame(1), frame(2, {}), frame(3, **HALF)),
+                      reduce(frame(1), SnapshotFrame(dataclasses.replace(
+                          frames[1].snapshot, completed_at=T0 + 2 * DAY + HOUR), tuple(dataclasses.replace(
+                              row, observed_at=T0 + 2 * DAY + HOUR) for row in frames[1].observations)))):
+            with self.subTest(offers=len(other.offers)), self.assertRaises(changes_ci_v1.LegacyProjectionError):
+                changes_ci_v1.project(frames, other)
+        self.assertTrue(issubclass(changes_ci_v1.LegacyProjectionError, RuntimeError))
+        self.assertFalse(issubclass(changes_ci_v1.LegacyProjectionError, (ValueError, LookupError)))
+
+    def test_an_unexplained_end_of_an_event_is_refused(self):
+        frames = (frame(1), frame(2, **HALF), frame(3, **HALF))
+        real = advertised_detection.analyze_advertised_history
+
+        def dropping(history, *, now):
+            made = real(history, now=now)
+            if len(history) < 3:
+                return made
+            return dataclasses.replace(made, offerings=tuple(
+                dataclasses.replace(item, decrease_event=None) for item in made.offerings))
+
+        def renaming(history, *, now):
+            made = real(history, now=now)
+            if len(history) < 3:
+                return made
+            return dataclasses.replace(made, offerings=tuple(dataclasses.replace(
+                item, decrease_event=None,
+                reset_reason=advertised_detection.AdvertisedResetReason.FIRST_OBSERVATION) for item in made.offerings))
+
+        def late(history, *, now):
+            made = real(history, now=now)
+            if len(history) != 2:
+                return made
+            return dataclasses.replace(made, offerings=tuple(
+                dataclasses.replace(item, decrease_event=None) for item in made.offerings))
+        for fake in (dropping, renaming, late):
+            with self.subTest(fake=fake.__name__), mock.patch.object(changes_ci_v1, "analyze_advertised_history", fake):
+                with self.assertRaises(changes_ci_v1.LegacyProjectionError): project(*frames)
 
 if __name__ == "__main__":
     unittest.main()
