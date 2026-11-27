@@ -25,16 +25,17 @@ from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord, get_successful_history
 
+from . import changes_ci_v1
 from .canonical import Tagged, canonical_number, canonical_timestamp, digest, encode_tagged, tag
 from .identity import content_tree, identity_tree
 from .model import (
-    IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, Offer,
-    OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
+    IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, ObservedPriceChange,
+    Offer, OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
 )
-from .policies import ci_v2, openrouter
-from .registry import POLICY_MANIFEST, Manifest, manifest_digest
+from .policies import ci_v1, ci_v2, openrouter
+from .registry import POLICY_MANIFEST, Manifest, declaration_for, manifest_digest
 from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
-from .values import EvidenceRef, known
+from .values import EvidenceRef, PolicyRef, known
 
 _INPUT_PREFIX = "mpw-input-v1"
 _SEMANTIC_PREFIX = "mpw-semantic-v1"
@@ -322,23 +323,51 @@ def _check_semantic_arguments(manifest_fingerprint: object, input_fingerprint: o
         raise ValueError("reductions must be in strictly increasing provider order")
 
 
-def semantic_tree(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple) -> Tagged:
+def _check_changes(changes: object, reductions: tuple) -> None:
+    """C36: ``changes`` is a tuple of ObservedPriceChange in strictly increasing ``(offer_id, to_occurrence)``
+    order, each joining two adjacent occurrences of one offer of ``reductions`` in one presence episode."""
+    _require_type("changes", changes, tuple)
+    for change in changes:
+        _require_type("change", change, ObservedPriceChange)
+    keys = [(change.offer_id, change.to_occurrence) for change in changes]
+    if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+        raise ValueError("changes must be in strictly increasing (offer_id, to_occurrence) order")
+    offers = {offer.offer_id: offer for reduction in reductions for offer in reduction.offers}
+    for change in changes:
+        offer = offers.get(change.offer_id)
+        if offer is None:
+            raise ValueError(f"a change names offer {change.offer_id}, which is not in the reductions")
+        if change.to_occurrence >= len(offer.occurrences):
+            raise ValueError(f"offer {change.offer_id} has no occurrence {change.to_occurrence}")
+        before, after = offer.occurrences[change.from_occurrence], offer.occurrences[change.to_occurrence]
+        if (before.last_snapshot_id != change.from_snapshot_id or after.first_snapshot_id != change.to_snapshot_id
+                or after.first_observed_at != change.observed_at):
+            raise ValueError(f"a change of offer {change.offer_id} does not match its occurrences")
+        if before.presence_episode != after.presence_episode:
+            raise ValueError(f"a change of offer {change.offer_id} joins two presence episodes")
+
+
+def semantic_tree(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple,
+                  changes: tuple = ()) -> Tagged:
     """The definition of the semantic fingerprint as one tagged tree. For tests and small inputs."""
     _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
+    _check_changes(changes, reductions)
     return ("a", (("s", IDENTITY_SCHEME), ("s", manifest_fingerprint), ("s", input_fingerprint), ("a", tuple(
         ("a", (("s", reduction.provider),
                ("a", tuple(_interpretation_tree(item) for item in reduction.snapshots)),
                ("a", tuple(_offer_tree(offer) for offer in reduction.offers))))
-        for reduction in reductions))))
+        for reduction in reductions)), ("a", tuple(tag(change) for change in changes))))
 
 
-def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple) -> str:
+def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple,
+                    changes: tuple = ()) -> str:
     """``digest("mpw-semantic-v1", semantic_tree(...))``, hashed one snapshot or one offer at a time.
 
     The framing text below is exactly what ``encode_tagged`` writes for the arrays
     of ``semantic_tree``: ``["a",[`` items joined by commas ``]]``.
     """
     _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
+    _check_changes(changes, reductions)
 
     def encoded(tree: Tagged) -> bytes:
         return encode_tagged(tree).encode("utf-8")
@@ -360,6 +389,11 @@ def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reduction
                 hasher.update(b",")
             hasher.update(encoded(_offer_tree(offer)))
         hasher.update(b"]]]]")
+    hasher.update(b']],["a",[')
+    for index, change in enumerate(changes):
+        if index:
+            hasher.update(b",")
+        hasher.update(encoded(tag(change)))
     hasher.update(b"]]]]")
     return hasher.hexdigest()
 
@@ -415,6 +449,7 @@ class InterpretationReport:
     evaluated_at: datetime
     reductions: tuple
     evaluations: tuple[OfferEvaluation, ...]
+    changes: tuple[ObservedPriceChange, ...]
 
     def __post_init__(self) -> None:
         from .reduce import Reduction                                        # T15
@@ -440,6 +475,7 @@ class InterpretationReport:
             raise ValueError("evaluations must be in strictly increasing offer_id order")
         if ids != [offer.offer_id for offer in self.offers]:
             raise ValueError("there is exactly one evaluation for each offer")
+        _check_changes(self.changes, self.reductions)
 
     @property
     def offers(self) -> tuple[Offer, ...]:
@@ -449,18 +485,38 @@ class InterpretationReport:
 
 
 def production_policies() -> dict:
-    """The policies that have code, as a new dict on every call (T1). CI v1 arrives in U5."""
-    return {ci_v2.POLICY: ci_v2.interpret_row, openrouter.POLICY: openrouter.interpret_row}
+    """The policies that have code, as a new dict on every call (T1)."""
+    return {ci_v1.POLICY: ci_v1.interpret_row, ci_v2.POLICY: ci_v2.interpret_row,
+            openrouter.POLICY: openrouter.interpret_row}
+
+
+def production_projections() -> dict:
+    """The change projections that have code, by the policy they serve, as a new dict on every call."""
+    return {ci_v1.POLICY: changes_ci_v1.project}
+
+
+def _check_projections(manifest: Manifest, projections: object) -> dict:
+    """C39: a dict from PolicyRefs the manifest declares to callables; ``None`` means none."""
+    if projections is None:
+        return {}
+    _require_type("projections", projections, dict)
+    for ref, projection in projections.items():
+        _require_type("projection policy", ref, PolicyRef)
+        declaration_for(manifest, ref)
+        if not callable(projection):
+            raise TypeError(f"the projection for {ref!r} must be callable")
+    return projections
 
 
 def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict, *,
-                   now: datetime) -> InterpretationReport:
+                   now: datetime, projections: dict | None = None) -> InterpretationReport:
     """The pure core: interpret every provider's history under ``manifest`` and ``policies`` and
     evaluate every offer at ``now`` (T10, T12). Reads no storage and no clock."""
     from .reduce import PolicyContractError, reduce_history                  # T15
 
     _require_type("manifest", manifest, Manifest)
     require_now(now)
+    projections = _check_projections(manifest, projections)
     input_fingerprint = input_digest(frames_by_provider)            # validates every frame and all evidence
     completions = [frame.snapshot.completed_at for frames in frames_by_provider.values() for frame in frames]
     if completions:
@@ -474,20 +530,33 @@ def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict,
                 raise PolicyContractError(f"offer {offer.offer_id} is yielded by providers "
                                           f"{owners[offer.offer_id]!r} and {reduction.provider!r}")
             owners[offer.offer_id] = reduction.provider
+    changes = []
+    for reduction in reductions:
+        bound = {item.policy for item in reduction.snapshots}
+        for ref in sorted(projections, key=lambda ref: (ref.policy_id, ref.version)):
+            if ref not in bound:
+                continue
+            made = projections[ref](canonical_frames(reduction.provider, frames_by_provider[reduction.provider]),
+                                    reduction)
+            if type(made) is not tuple or any(type(item) is not ObservedPriceChange for item in made):
+                raise PolicyContractError(f"the projection for {ref!r} must return a tuple of ObservedPriceChange")
+            changes.extend(made)
+    changes = tuple(sorted(changes, key=lambda change: (change.offer_id, change.to_occurrence)))
     offers = sorted((offer for reduction in reductions for offer in reduction.offers),
                     key=lambda offer: offer.offer_id)
     evaluations = tuple(evaluate_offer(offer, now) for offer in offers)
     manifest_fingerprint = manifest_digest(manifest)
-    semantic_fingerprint = semantic_digest(manifest_fingerprint, input_fingerprint, reductions)
+    semantic_fingerprint = semantic_digest(manifest_fingerprint, input_fingerprint, reductions, changes)
     evaluation_fingerprint = evaluation_digest(semantic_fingerprint, now, evaluations)
     return InterpretationReport(IDENTITY_SCHEME, manifest, manifest_fingerprint, input_fingerprint,
-                                semantic_fingerprint, evaluation_fingerprint, now, reductions, evaluations)
+                                semantic_fingerprint, evaluation_fingerprint, now, reductions, evaluations, changes)
 
 
 def interpret_frames(frames_by_provider: dict, *, now: datetime) -> InterpretationReport:
     """The production entry point over frames already read: the pinned manifest and the policies that
     have code (§D.2, §D.6). Superseded policy versions are not selectable."""
-    return interpret_with(POLICY_MANIFEST, production_policies(), frames_by_provider, now=now)
+    return interpret_with(POLICY_MANIFEST, production_policies(), frames_by_provider, now=now,
+                          projections=production_projections())
 
 
 # ---------------------------------------------------------------------------

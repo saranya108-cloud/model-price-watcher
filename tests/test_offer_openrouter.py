@@ -197,6 +197,9 @@ class RowConsistencyTests(unittest.TestCase):
                                  "openrouter_input_column_mismatch")          # the first disagreement is reported
         self.assertEqual(one(MODEL, input_per_million=Decimal("1.000"), output_per_million=2).outcome,
                          OO.INTERPRETED)                                       # by Decimal value
+        for column in (True, "1", "1.0", False):                             # U4 review, survivor 2
+            self.assert_inconsistent(one(MODEL, input_per_million=column), "openrouter_input_column_mismatch")
+            self.assert_inconsistent(one(MODEL, output_per_million=column), "openrouter_output_column_mismatch")
 
     def test_the_raw_id_must_be_the_rows(self):
         self.assert_inconsistent(one(MODEL, offering_id="M"), "openrouter_offering_id_mismatch")
@@ -315,7 +318,7 @@ CONTENT_DIGESTS = {
     "example/model:extended": "825569e126a3ccc65b0c6ce90242b04d8d23302b349608066d3ab77c6e7ed379",
     "Example/Model": "b64bd3a3ab61d0bf69a135cb47e67d676db5a06937f49574a890078c24b027b4",
     "example/unknown": "d7dcf7a0f6ea566d93bda8440567bacef5953338b2a52fd829fc0a788e6c119e"}
-FIXTURE_SEMANTIC_DIGEST = "154673811b25bcde341ff5fcceada34a5ae4a7a0dab388c87edeba0bf5e8ac2b"
+FIXTURE_SEMANTIC_DIGEST = "d644af5c7a1957fb4336caa10fed29c820b516c4c01b06994094afa72cadb64c"
 
 
 class ProjectionTests(unittest.TestCase):

@@ -3,20 +3,25 @@
 
 import dataclasses
 import json
+import os
 import random
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from unittest import mock
 
-from model_price_watcher import advertised_detection
+from model_price_watcher import advertised_detection, detection, storage
 from model_price_watcher import legacy_cheaper_inference as legacy
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import SourceMetadata
-from model_price_watcher.offers import changes_ci_v1
-from model_price_watcher.offers.canonical import digest, encode_tagged
+from model_price_watcher.offers import changes_ci_v1, interpret
+from model_price_watcher.offers.canonical import digest, encode_tagged, tag
 from model_price_watcher.offers.identity import content_tree, offer_id
-from model_price_watcher.offers.interpret import interpret_with
+from model_price_watcher.offers.interpret import (
+    interpret_frames, interpret_with, production_policies, production_projections, read_offers, semantic_digest,
+    semantic_tree,
+)
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, ChangeAggregate, ChangeDirection, CloseReason,
     CommercialRole, Condition, Dimension, DimensionChange, DimensionKind, LegacyClearReason, LegacyEvent,
@@ -25,8 +30,8 @@ from model_price_watcher.offers.model import (
 )
 from model_price_watcher.offers.policies import ci_v1 as policy
 from model_price_watcher.offers.policies import ci_v2
-from model_price_watcher.offers.reduce import reduce_history
-from model_price_watcher.offers.registry import POLICY_MANIFEST, PolicyPosture, declaration_for
+from model_price_watcher.offers.reduce import PolicyContractError, reduce_history
+from model_price_watcher.offers.registry import POLICY_MANIFEST, PolicyPosture, RegistryError, declaration_for
 from model_price_watcher.offers.values import (
     EvidenceKind, EvidenceRef, FieldClass, Origin, OriginKind, PolicyRef, ProvenanceRecord, known, missing, unknown,
 )
@@ -786,6 +791,211 @@ class LegacyProjectionTests(unittest.TestCase):
         for fake in (dropping, renaming, late):
             with self.subTest(fake=fake.__name__), mock.patch.object(changes_ci_v1, "analyze_advertised_history", fake):
                 with self.assertRaises(changes_ci_v1.LegacyProjectionError): project(*frames)
+
+
+# ---------------------------------------------------------------------------
+# Entry points, the report and the semantic digest (C.15, D.2; AM-8 §4; PR-14, PR-15)
+
+def report(*frames, now=None):
+    now = max(f.snapshot.completed_at for f in frames) if now is None else now
+    return interpret_frames({STREAM: tuple(frames)}, now=now)
+
+
+M_FP, I_FP = "m" * 64, "i" * 64
+CI_SEMANTIC_DIGEST = "c178a49c1098afb57de21b872ccc1ffe9aba8c7f7de82b8a940513b62ce38efc"
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_production_wiring(self):
+        self.assertEqual(production_policies()[policy.POLICY], policy.interpret_row)
+        made = production_projections()
+        self.assertIs(type(made), dict)
+        self.assertEqual(made, {policy.POLICY: changes_ci_v1.project})
+        made.clear()
+        self.assertEqual(len(production_projections()), 1)                           # a fresh dict each time
+
+    def test_a_v1_history_is_interpreted_with_its_changes(self):
+        frames = (frame(1, {"A": {}, "B": {}}), frame(2, {"A": HALF, "B": {}}), frame(3, {"A": HALF, "B": {}}))
+        made = interpret_frames({STREAM: frames}, now=T0 + 3 * DAY)
+        (reduction,) = made.reductions
+        self.assertEqual([(s.outcome, s.policy) for s in reduction.snapshots], [(SO.INTERPRETED, policy.POLICY)] * 3)
+        self.assertEqual(made.changes, changes_ci_v1.project(frames, reduction))
+        self.assertEqual(lives(made.changes), [(1, 2, 3, None)])
+        self.assertEqual([e.status.current for e in made.evaluations], [True, True])
+        self.assertEqual(made.semantic_digest,
+                         semantic_digest(made.manifest_digest, made.input_digest, made.reductions, made.changes))
+        self.assertNotEqual(made.semantic_digest,
+                            semantic_digest(made.manifest_digest, made.input_digest, made.reductions))
+        self.assertEqual(made.semantic_digest, CI_SEMANTIC_DIGEST)
+        self.assertEqual(made, interpret_with(POLICY_MANIFEST, production_policies(), {STREAM: frames},
+                                              now=T0 + 3 * DAY, projections=production_projections()))
+
+    def test_pr14_changes_do_not_depend_on_now(self):
+        frames = (frame(1), frame(2, **HALF), frame(3, **HALF))
+        fresh, stale = report(*frames, now=T0 + 3 * DAY), report(*frames, now=T0 + 90 * DAY)
+        self.assertEqual(stale.changes, fresh.changes)
+        self.assertEqual(lives(stale.changes), [(1, 2, 3, None)])
+        self.assertEqual(stale.semantic_digest, fresh.semantic_digest)
+        self.assertNotEqual(stale.evaluation_digest, fresh.evaluation_digest)
+        self.assertEqual([e.status.primary_reason for e in stale.evaluations], [NotCurrentReason.STALE])
+
+    def test_pr15_legacy_presence_is_not_current_status(self):                       # AM-12 §6
+        frames = (frame(1), frame(2, **HALF))
+        legacy_report = advertised_detection.analyze_advertised_history(frames, now=T0 + 90 * DAY)
+        self.assertIs(legacy_report.offerings[0].presence, detection.Presence.CURRENT)
+        made = report(*frames, now=T0 + 90 * DAY)
+        self.assertEqual((made.offers[0].presence, made.evaluations[0].status.current), (P.PRESENT, False))
+        unresolved = report(frame(1, available_until=None), frame(2, available_until=None, **HALF), now=T0 + 2 * DAY)
+        self.assertEqual((len(unresolved.changes), unresolved.evaluations[0].status.current), (1, False))
+
+    def test_the_projection_runs_only_for_a_history_bound_to_its_policy(self):       # C39
+        refuse = mock.Mock(side_effect=AssertionError("the legacy analysis ran"))
+        with mock.patch.object(changes_ci_v1, "analyze_advertised_history", refuse):
+            pure_v2 = report(frame(1, source=V2), frame(2, source=V2, **HALF))
+            empty = interpret_frames({STREAM: (), "openrouter": ()}, now=T0)
+            self.assertEqual((pure_v2.changes, empty.changes), ((), ()))
+            with self.assertRaises(AssertionError): report(frame(1, source=V2), frame(2))
+            with self.assertRaises(AssertionError): report(frame(1, model_type="image"))
+            unprojected = interpret_with(POLICY_MANIFEST, production_policies(), {STREAM: (frame(1), frame(2, **HALF))},
+                                         now=T0 + 2 * DAY)
+            self.assertEqual(unprojected.changes, ())
+        with mock.patch.object(changes_ci_v1, "analyze_advertised_history",
+                               wraps=advertised_detection.analyze_advertised_history) as spy:
+            report(frame(1, source=V2), frame(2), frame(3, source=V2))
+        self.assertEqual(spy.call_count, 3)
+
+    def test_projections_argument(self):
+        frames = {STREAM: (frame(1), frame(2, **HALF))}
+        code = production_policies()
+
+        def run(projections):
+            return interpret_with(POLICY_MANIFEST, code, frames, now=T0 + 2 * DAY, projections=projections)
+        self.assertEqual(run({}).changes, ())
+        self.assertEqual(run(None).changes, ())
+        self.assertEqual(run({ci_v2.POLICY: mock.Mock(side_effect=AssertionError("not bound"))}).changes, ())
+        seen = []
+
+        def recording(history, reduction):
+            seen.append((history, reduction))
+            return ()
+        made = run({policy.POLICY: recording})
+        self.assertEqual(seen, [(frames[STREAM], made.reductions[0])])
+        for bad in ([], (), "x"):
+            with self.assertRaises(TypeError): run(bad)
+        with self.assertRaises(TypeError): run({"mpw-offers-ci-v1": changes_ci_v1.project})
+        with self.assertRaises(TypeError): run({policy.POLICY: "project"})
+        with self.assertRaises(TypeError): run({ci_v2.POLICY: "project"})          # checked even when never called
+        with self.assertRaises(RegistryError): run({PolicyRef("mpw-offers-ci-v1", 2): changes_ci_v1.project})
+        (good,) = run(production_projections()).changes
+        for returned in ([good], good, None, (good, "x")):
+            with self.subTest(returned=type(returned).__name__), self.assertRaises(PolicyContractError):
+                run({policy.POLICY: lambda history, reduction: returned})
+        with self.assertRaises(ValueError):                                          # a change for no offer
+            run({policy.POLICY: lambda history, reduction: (dataclasses.replace(good, offer_id="mpwo1:" + "0" * 64),)})
+        two = {STREAM: (frame(1, {"X": {}, "Y": {}}), frame(2, {"X": HALF, "Y": HALF}))}
+        ordered = interpret_frames(two, now=T0 + 2 * DAY).changes
+        backwards = interpret_with(POLICY_MANIFEST, code, two, now=T0 + 2 * DAY, projections={
+            policy.POLICY: lambda history, reduction: tuple(reversed(changes_ci_v1.project(history, reduction)))})
+        self.assertEqual((len(ordered), backwards.changes), (2, ordered))            # the report sorts them
+
+    def test_frames_reach_the_projection_in_storage_order(self):
+        frames = (frame(3, {"B": HALF, "A": HALF}), frame(1, {"B": {}, "A": {}}), frame(2, {"A": HALF, "B": {}}))
+        made = interpret_frames({STREAM: frames}, now=T0 + 3 * DAY)
+        ordered = interpret_frames({STREAM: (frames[1], frames[2], frames[0])}, now=T0 + 3 * DAY)
+        self.assertEqual(made, ordered)
+        self.assertEqual(sorted(lives(made.changes)), [(1, 2, 3, None), (2, 3, 3, None)])
+
+    def test_report_record_rules(self):
+        good = report(frame(1, {"A": {}, "B": {}}), frame(2, {"A": HALF, "B": HALF}), frame(3, {"A": HALF, "B": HALF}))
+        first, second = good.changes
+        self.assertLess(first.offer_id, second.offer_id)
+        for changes in [(second, first), (first, first), (dataclasses.replace(first, offer_id="mpwo1:" + "0" * 64),),
+                        (dataclasses.replace(first, from_occurrence=1, to_occurrence=2),),
+                        (dataclasses.replace(first, from_snapshot_id=3),),
+                        (dataclasses.replace(first, to_snapshot_id=3),),
+                        (dataclasses.replace(first, observed_at=T0 + 3 * DAY),)]:
+            with self.subTest(changes=repr(changes)[:50]), self.assertRaises(ValueError):
+                dataclasses.replace(good, changes=changes)
+        for changes in ([first, second], (first, "x"), None):
+            with self.subTest(changes=repr(changes)[:50]), self.assertRaises(TypeError):
+                dataclasses.replace(good, changes=changes)
+        self.assertEqual(dataclasses.replace(good, changes=(first,)).changes, (first,))
+        gap = report(frame(1), frame(2, {}), frame(3, **HALF))
+        (offer,) = gap.offers
+        across = ObservedPriceChange(offer.offer_id, 0, 1, 1, 3, T0 + 3 * DAY, first.dimension_changes,
+                                     ChangeAggregate.DECREASE, False, None)
+        with self.assertRaises(ValueError): dataclasses.replace(gap, changes=(across,))     # two presence episodes
+
+    def test_semantic_digest_covers_every_field_of_a_change(self):
+        good = report(frame(1, {"A": {}, "B": {}}), frame(2, {"A": HALF, "B": HALF}), frame(3, {"A": HALF, "B": HALF}))
+        first, second = good.changes
+
+        def fingerprint(changes):
+            streamed = semantic_digest(M_FP, I_FP, good.reductions, changes)
+            self.assertEqual(streamed, digest("mpw-semantic-v1", semantic_tree(M_FP, I_FP, good.reductions, changes)))
+            return streamed
+        part = first.dimension_changes[0]
+        variants = [(), (first,), (second,), (first, second),
+                    (dataclasses.replace(first, context_changed=True), second),
+                    (dataclasses.replace(first, legacy=None), second),
+                    (dataclasses.replace(first, legacy=LegacyEvent(2, None)), second),
+                    (dataclasses.replace(first, legacy=LegacyEvent(3, L.ABSENCE)), second),
+                    (dataclasses.replace(first, legacy=LegacyEvent(3, L.INCREASE)), second),
+                    (dataclasses.replace(first, dimension_changes=(dataclasses.replace(
+                        part, percentage=Decimal("49")), first.dimension_changes[1])), second),
+                    (dataclasses.replace(first, dimension_changes=(dataclasses.replace(
+                        part, previous=Decimal("3")), first.dimension_changes[1])), second),
+                    (dataclasses.replace(first, dimension_changes=(dataclasses.replace(
+                        part, percentage_status=PercentageStatus.ROUNDED), first.dimension_changes[1])), second),
+                    (dataclasses.replace(first, dimension_changes=(part,)), second)]
+        self.assertEqual(len({fingerprint(changes) for changes in variants}), len(variants))
+        self.assertEqual(semantic_digest(M_FP, I_FP, good.reductions), fingerprint(()))
+        text = encode_tagged(semantic_tree(M_FP, I_FP, good.reductions, (first,)))
+        self.assertTrue(text.endswith(',["a",[' + encode_tagged(tag(first)) + ']]]]'))
+        with mock.patch.object(interpret, "semantic_tree", side_effect=AssertionError("whole tree built")):
+            interpret.semantic_digest(M_FP, I_FP, good.reductions, good.changes)
+        for function in (semantic_digest, semantic_tree):
+            with self.assertRaises(ValueError): function(M_FP, I_FP, good.reductions, (second, first))
+            with self.assertRaises(ValueError): function(M_FP, I_FP, (), (first,))
+            with self.assertRaises(TypeError): function(M_FP, I_FP, good.reductions, [first])
+            with self.assertRaises(TypeError): function(M_FP, I_FP, good.reductions, (tag(first),))
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.connection = storage.open_database(os.path.join(self.directory.name, "a.sqlite"))
+        self.addCleanup(self.connection.close)
+
+    def write(self, n, source=V1, **changes):
+        at = T0 + n * DAY
+        row = dict(id="A", model_type="text", input_per_million="1", output_per_million="2", discount_percent="0")
+        if source is V2:
+            row.update(endpoint="/v1/chat/completions", supported_endpoints=[])
+        row.update(changes)
+        parsed = legacy.parse_catalog(json.dumps({"models": [row]}), observed_at=at, source=source)
+        self.assertTrue(parsed.accepted)
+        storage.write_snapshot(self.connection, provider=STREAM, started_at=at, completed_at=at, source=source,
+                               observations=parsed.observations)
+
+    def test_a_stored_v1_history_gives_the_same_result_as_its_frames(self):
+        self.write(1)
+        self.write(2, **HALF)
+        self.write(3, available_until=None, **HALF)
+        self.write(4, source=V2)
+        stored = read_offers(self.connection, providers=(STREAM,), now=T0 + 4 * DAY)
+        direct = report(frame(1), frame(2, **HALF), frame(3, available_until=None, **HALF), frame(4, source=V2),
+                        now=T0 + 4 * DAY)
+        self.assertEqual([(o.offer_id, [x.content_digest for x in o.occurrences], o.presence) for o in stored.offers],
+                         [(o.offer_id, [x.content_digest for x in o.occurrences], o.presence) for o in direct.offers])
+        self.assertEqual(lives(stored.changes), [(1, 2, 2, L.BASIS_CHANGED)])
+        self.assertEqual(stored.changes, direct.changes)
+        self.assertEqual(stored.semantic_digest, direct.semantic_digest)
+        (offer,) = stored.offers
+        self.assertEqual(runs(offer), [(1, 1, CR.CONTENT_CHANGED, 0), (2, 2, CR.CONTENT_CHANGED, 0),
+                                       (3, 3, CR.UNINTERPRETABLE, 0)])
+        self.assertIs(offer.presence, P.LATEST_EVIDENCE_ONLY)
 
 if __name__ == "__main__":
     unittest.main()

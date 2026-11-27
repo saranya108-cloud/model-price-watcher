@@ -30,7 +30,7 @@ from model_price_watcher.offers.model import (
     NotCurrentReason, ObservationOutcome, OfferEvaluation, OfferKey, Presence, PriceComponent, PriceGroup,
     SnapshotOutcome, TimeRestriction,
 )
-from model_price_watcher.offers.policies import ci_v2
+from model_price_watcher.offers.policies import ci_v1, ci_v2
 from model_price_watcher.offers.policies import openrouter as openrouter_policy
 from model_price_watcher.offers.reduce import MissingPolicyError, PolicyContractError, Reduction, reduce_history
 from model_price_watcher.offers.registry import (
@@ -166,7 +166,7 @@ class CiV2PolicyTests(unittest.TestCase):
                          [[(OO.EVIDENCE_ONLY, ci_v2.REASON, ())] * 2, [], [(OO.EVIDENCE_ONLY, ci_v2.REASON, ())]])
         self.assertEqual(result.offers, ())
         v1 = ci_frame(4, "a", source=SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA)))
-        with self.assertRaises(MissingPolicyError):                             # CI v1 code arrives in U5
+        with self.assertRaises(MissingPolicyError):                             # no CI v1 code was handed in
             reduce_history(POLICY_MANIFEST, code, legacy.STREAM_ID, (v1,))
 
 
@@ -281,9 +281,9 @@ TINY_TEXT = (
     '["a",[["a",[["s","fictional"],["a",[["a",[["d","1e0"],["a",[["s","mpw-offers-fictional"],["d","1e0"]]],'
     '["e","PARTIALLY_INTERPRETED"],["n"],["a",[["a",[["a",[["e","FEED_OBSERVATION"],["d","1e0"],["s","a"],'
     '["s","fictional"],["s","https://fictional.example/models"],["s","fictional-v1"],["s","$"],'
-    '["t","2026-11-02T12:00:00.000000Z"]]],["s","fictional_column_mismatch"]]]]]]]]],["a",[]]]]]]]]')
-TINY_DIGEST = "62315aaddf268144db2639f7c000650b690571ccf1f4616457051cbcc119ac09"
-RICH_DIGEST = "555708253e969a0c750336aa3b75010bde572f240f3c2a8b04e9d5c41aa8c744"
+    '["t","2026-11-02T12:00:00.000000Z"]]],["s","fictional_column_mismatch"]]]]]]]]],["a",[]]]]]],["a",[]]]]')
+TINY_DIGEST = "22764d1a203221b3ec046d6c2c8ab5513628a28b1ac2809b600e18524efae6f2"
+RICH_DIGEST = "8c61d644b27c6896c6f3b5d9817f898cf08b4d60d0af8634eee39700372d4f8d"
 RICH_EVALUATION_DIGEST = "6a80a9d212a094ab9564f95d61696dae21468c26f2c50f39ae4518f282309eae"
 EMPTY_EVALUATION_TEXT = '["a",[["s","' + "s" * 64 + '"],["t","2026-11-01T12:00:00.000000Z"],["a",[]]]]'
 
@@ -299,9 +299,9 @@ class SemanticDigestTests(unittest.TestCase):
 
     def test_no_providers_and_empty_history(self):
         head = '["a",[["s","mpw-offer-identity-v1"],["s","' + M_FP + '"],["s","' + I_FP + '"],'
-        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, ())), head + '["a",[]]]]')
+        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, ())), head + '["a",[]],["a",[]]]]')
         self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, (reduce(),))),
-                         head + '["a",[["a",[["s","fictional"],["a",[]],["a",[]]]]]]]]')
+                         head + '["a",[["a",[["s","fictional"],["a",[]],["a",[]]]]]],["a",[]]]]')
         self.assertNotEqual(semantic_digest(M_FP, I_FP, ()), semantic_digest(M_FP, I_FP, (reduce(),)))
 
     def test_streamed_digest_equals_the_tree_definition(self):
@@ -518,12 +518,13 @@ class ProductionEntryPointTests(unittest.TestCase):
     def test_production_policies(self):
         code = production_policies()
         self.assertIs(type(code), dict)
-        self.assertEqual(code, {ci_v2.POLICY: ci_v2.interpret_row,
+        self.assertEqual(code, {ci_v1.POLICY: ci_v1.interpret_row, ci_v2.POLICY: ci_v2.interpret_row,
                                 openrouter_policy.POLICY: openrouter_policy.interpret_row})
         for ref in code:
             declaration_for(POLICY_MANIFEST, ref)
+        self.assertEqual({binding.policy for binding in POLICY_MANIFEST.bindings}, set(code))   # every policy has code
         code.clear()
-        self.assertEqual(len(production_policies()), 2)                          # a fresh dict each time
+        self.assertEqual(len(production_policies()), 3)                          # a fresh dict each time
 
     def test_interpret_frames_uses_the_production_manifest(self):
         frames = {legacy.STREAM_ID: (ci_frame(1, "a", "b"), ci_frame(2, "a")),
@@ -537,10 +538,13 @@ class ProductionEntryPointTests(unittest.TestCase):
         self.assertEqual([s.outcome for s in other.snapshots], [SO.UNSUPPORTED_SOURCE])
         self.assertEqual((result.offers, result.evaluations), ((), ()))
 
-    def test_ci_v1_fails_loudly_until_u5(self):                                  # R6
+    def test_a_hand_built_ci_v1_frame_the_legacy_analysis_rejects_fails_loudly(self):   # U5, decision C34
         at = T0 + DAY
         v1 = ci_frame(1, "a", source=SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA)))
-        with self.assertRaises(MissingPolicyError): interpret_frames({legacy.STREAM_ID: (v1,)}, now=at)
+        reduction = reduce_history(POLICY_MANIFEST, production_policies(), legacy.STREAM_ID, (v1,))
+        self.assertEqual([(s.outcome, [o.outcome for o in s.observations]) for s in reduction.snapshots],
+                         [(SO.INTERPRETED, [OO.EVIDENCE_ONLY])])                 # the row has no quote
+        with self.assertRaises(ValueError): interpret_frames({legacy.STREAM_ID: (v1,)}, now=at)
 
     def test_openrouter_frames_are_interpreted(self):                            # U4
         at = T0 + DAY
