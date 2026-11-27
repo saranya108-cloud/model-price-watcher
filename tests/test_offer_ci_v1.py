@@ -588,6 +588,18 @@ class LegacyProjectionTests(unittest.TestCase):
                          [ChangeDirection.UNCHANGED, ChangeDirection.UNCHANGED, ChangeDirection.DECREASE])
         self.assertEqual(changes_ci_v1.current_events(made), made[2:])
 
+    def test_an_event_outlives_an_occurrence_that_changes_only_its_context(self):   # Astra's second look, question 5
+        frames = (frame(1), frame(2, **HALF), frame(3, discount_percent="10", **HALF),
+                  frame(4, discount_percent="10", input_per_million="0.25"))
+        (offer,) = reduce(*frames).offers
+        self.assertEqual(runs(offer), [(1, 1, CR.CONTENT_CHANGED, 0), (2, 2, CR.CONTENT_CHANGED, 0),
+                                       (3, 3, CR.CONTENT_CHANGED, 0), (4, 4, CR.OPEN, 0)])
+        made = project(*frames)
+        self.assertEqual(lives(made), [(1, 2, 3, L.DECREASE), (3, 4, 4, None)])     # still carried through snapshot 3
+        self.assertEqual([(c.from_occurrence, c.to_occurrence, c.context_changed) for c in made],
+                         [(0, 1, False), (2, 3, False)])
+        self.assertEqual(lives(project(*frames[:3])), [(1, 2, 3, None)])             # no change joins 2 to 3
+
     def test_a_return_after_a_barrier_starts_a_fresh_baseline(self):
         made = project(frame(1), frame(2, **HALF), frame(3, source=V2, **HALF), frame(4, **HALF),
                        frame(5, input_per_million="0.25"), frame(6, {}), frame(7, input_per_million="0.1"),
@@ -712,7 +724,11 @@ class LegacyProjectionTests(unittest.TestCase):
                                  amounts(before.state))
                 self.assertEqual({d.dimension: known(d.current) for d in item.dimension_changes},
                                  amounts(after.state))
-                self.assertIn(item.legacy.active_through_snapshot_id, [ref.snapshot_id for ref in after.evidence])
+                (holder,) = [o for o in offers[item.offer_id].occurrences
+                             if item.legacy.active_through_snapshot_id in [ref.snapshot_id for ref in o.evidence]]
+                self.assertGreaterEqual(holder.occurrence_index, item.to_occurrence)
+                self.assertEqual((holder.presence_episode, amounts(holder.state)),
+                                 (after.presence_episode, amounts(after.state)))       # carried while unchanged
         self.assertGreater(total, 30)
         self.assertEqual(reasons, set(L) | {None})
 
