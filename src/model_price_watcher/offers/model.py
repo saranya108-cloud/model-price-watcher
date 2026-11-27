@@ -9,6 +9,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 
 from .canonical import PreTagged
 from .values import EvidenceRef, FieldClass, PolicyRef, ProvenanceRecord, Value, not_represented
@@ -790,3 +791,141 @@ class OfferEvaluation:
         freshness = None if self.freshness is None else self.freshness.state
         if self.status != summarize_status(self.presence, freshness, self.group_states):
             raise ValueError("status must summarize presence, freshness and group states")
+
+
+# --- Gate 1b U5: observed price changes (C.12, E.8; AM-12 §3) ---
+
+OBSERVED_PRICE_CHANGE_LABEL = "observed price change"
+
+
+class ChangeDirection(enum.Enum):
+    UNCHANGED = "unchanged"
+    DECREASE = "decrease"
+    INCREASE = "increase"
+    UNKNOWN = "unknown"
+
+
+class ChangeAggregate(enum.Enum):
+    UNCHANGED = "unchanged"
+    DECREASE = "decrease"
+    INCREASE = "increase"
+    MIXED = "mixed"
+    PARTIAL = "partial"
+    NONCOMPARABLE = "noncomparable"
+
+
+class PercentageStatus(enum.Enum):
+    EXACT = "exact"
+    ROUNDED = "rounded"
+    UNKNOWN_PRICE = "unknown_price"
+    ZERO_BASE = "zero_base"
+    NUMERIC_RANGE = "numeric_range"
+
+
+class LegacyClearReason(enum.Enum):
+    """What ended a legacy decrease event: a legacy reset reason, a legacy aggregate, or a newer
+    decrease that replaced it (``DECREASE``)."""
+
+    ABSENCE = "absence"
+    BASIS_CHANGED = "basis_changed"
+    QUOTE_UNSUPPORTED = "quote_unsupported"
+    TIME_ORDER_RESET = "time_order_reset"
+    UNKNOWN_COMPONENT = "unknown_component"
+    INCREASE = "increase"
+    MIXED = "mixed"
+    DECREASE = "decrease"
+
+
+def aggregate_direction(directions: tuple[ChangeDirection, ...]) -> ChangeAggregate:
+    """The accepted aggregate of component directions, for any number of components."""
+    _require_tuple_of("directions", directions, ChangeDirection)
+    if not directions:
+        raise ValueError("directions must not be empty")
+    unknown = directions.count(ChangeDirection.UNKNOWN)
+    if unknown:
+        return ChangeAggregate.NONCOMPARABLE if unknown == len(directions) else ChangeAggregate.PARTIAL
+    if ChangeDirection.DECREASE in directions and ChangeDirection.INCREASE in directions:
+        return ChangeAggregate.MIXED
+    if ChangeDirection.DECREASE in directions:
+        return ChangeAggregate.DECREASE
+    if ChangeDirection.INCREASE in directions:
+        return ChangeAggregate.INCREASE
+    return ChangeAggregate.UNCHANGED
+
+
+def _require_optional_finite_decimal(name: str, value: object) -> None:
+    if value is not None and (type(value) is not Decimal or not value.is_finite()):
+        raise TypeError(f"{name} must be a finite Decimal or None")
+
+
+@dataclass(frozen=True)
+class DimensionChange:
+    dimension: Dimension
+    previous: Decimal | None
+    current: Decimal | None
+    direction: ChangeDirection
+    percentage: Decimal | None
+    percentage_status: PercentageStatus
+
+    def __post_init__(self) -> None:
+        _require_type("dimension", self.dimension, Dimension)
+        _require_optional_finite_decimal("previous", self.previous)
+        _require_optional_finite_decimal("current", self.current)
+        _require_type("direction", self.direction, ChangeDirection)
+        _require_optional_finite_decimal("percentage", self.percentage)
+        _require_type("percentage_status", self.percentage_status, PercentageStatus)
+        if (self.direction is ChangeDirection.UNKNOWN) != (self.previous is None or self.current is None):
+            raise ValueError("the direction is UNKNOWN exactly when an amount is missing")
+
+
+@dataclass(frozen=True)
+class LegacyEvent:
+    active_through_snapshot_id: int
+    cleared_by: LegacyClearReason | None
+
+    def __post_init__(self) -> None:
+        _require_int("active_through_snapshot_id", self.active_through_snapshot_id)
+        _require_optional_type("cleared_by", self.cleared_by, LegacyClearReason)
+
+
+@dataclass(frozen=True)
+class ObservedPriceChange:
+    """A price change between two adjacent occurrences of one offer, in one presence episode."""
+
+    offer_id: str
+    from_occurrence: int
+    to_occurrence: int
+    from_snapshot_id: int
+    to_snapshot_id: int
+    observed_at: datetime
+    dimension_changes: tuple[DimensionChange, ...]
+    aggregate: ChangeAggregate
+    context_changed: bool
+    legacy: LegacyEvent | None
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        for name in ("from_occurrence", "to_occurrence", "from_snapshot_id", "to_snapshot_id"):
+            _require_int(name, getattr(self, name))
+        if type(self.observed_at) is not datetime:
+            raise TypeError("observed_at must be a datetime")
+        _require_tuple_of("dimension_changes", self.dimension_changes, DimensionChange)
+        _require_type("aggregate", self.aggregate, ChangeAggregate)
+        _require_type("context_changed", self.context_changed, bool)
+        _require_optional_type("legacy", self.legacy, LegacyEvent)
+        _require_aware_time("observed_at", self.observed_at)
+        if self.from_occurrence < 0 or self.to_occurrence != self.from_occurrence + 1:
+            raise ValueError("a change joins an occurrence to the next one")
+        if self.from_snapshot_id == self.to_snapshot_id:
+            raise ValueError("a change joins two different snapshots")
+        if not self.dimension_changes:
+            raise ValueError("a change has at least one dimension change")
+        dimensions = [item.dimension for item in self.dimension_changes]
+        if len(set(dimensions)) != len(dimensions):
+            raise ValueError("a dimension is named twice")
+        if self.aggregate is not aggregate_direction(tuple(item.direction for item in self.dimension_changes)):
+            raise ValueError("aggregate must be the aggregate of the component directions")
+
+    @property
+    def label(self) -> str:
+        return OBSERVED_PRICE_CHANGE_LABEL
