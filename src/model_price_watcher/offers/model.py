@@ -1257,3 +1257,128 @@ class SavingsQualification:
         """Every reason of every component result, once each, in declaration order."""
         found = {reason for item in self.component_results for reason in item.reasons}
         return tuple(reason for reason in ComparisonReason if reason in found)
+
+
+# --- Gate 1b U6b: factual classifications and facts (C.9, E.1; AM-4, AM-7 §5, AM-15 §2) ---
+
+PROGRAM_APPLICABILITY_UNRESOLVED = "program_applicability_unresolved"
+
+
+class ClassificationKind(enum.Enum):
+    """The §C.9 classification kinds. FREE is decided elsewhere (AM-1 §2)."""
+
+    NORMAL_LIST = "normal_list"
+    DISCOUNT = "discount"
+    PROMOTION = "promotion"
+    TIME_LIMITED = "time_limited"
+    FREE = "free"
+    BATCH = "batch"
+    SERVICE_TIER = "service_tier"
+    TIME_WINDOW = "time_window"
+
+
+_DIMENSION_KIND_ORDER = {kind: index for index, kind in enumerate(DimensionKind)}
+
+
+def dimension_sort_key(dimension: Dimension) -> tuple[int, str]:
+    """The canonical order of dimensions: by kind in declaration order, then by the OTHER name."""
+    _require_type("dimension", dimension, Dimension)
+    return (_DIMENSION_KIND_ORDER[dimension.kind], dimension.other or "")
+
+
+@dataclass(frozen=True)
+class Classification:
+    """C.9: one factual classification of one occurrence of an offer. ``group_index`` names the
+    price group it rests on, and is None exactly for PROMOTION, which rests on the offer's
+    program references (AM-15 §4). A classification never claims a saving."""
+
+    kind: ClassificationKind
+    offer_id: str
+    occurrence_index: int
+    group_index: int | None
+    rule_id: str
+    rule_version: int
+    justification: tuple[EvidenceRef, ...]
+    depends_on: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("kind", self.kind, ClassificationKind)
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_optional_type("group_index", self.group_index, int)
+        _require_type("rule_id", self.rule_id, str)
+        _require_int("rule_version", self.rule_version)
+        _require_tuple_of("justification", self.justification, EvidenceRef)
+        _require_tuple_of("depends_on", self.depends_on, str)
+        if self.occurrence_index < 0:
+            raise ValueError("occurrence_index must be >= 0")
+        if self.group_index is not None and self.group_index < 0:
+            raise ValueError("group_index must be >= 0")
+        if (self.group_index is None) != (self.kind is ClassificationKind.PROMOTION):
+            raise ValueError("group_index is None exactly for a PROMOTION classification")
+        _require_nonblank("rule_id", self.rule_id)
+        if self.rule_version < 1:
+            raise ValueError("rule_version must be >= 1")
+        if not self.justification:
+            raise ValueError("a classification needs at least one evidence ref")
+        if not self.depends_on:
+            raise ValueError("a classification depends on at least one part of the state")
+        if any(not item.strip() for item in self.depends_on):
+            raise ValueError("depends_on must not hold a blank pointer")
+        if any(later <= earlier for earlier, later in zip(self.depends_on, self.depends_on[1:])):
+            raise ValueError("depends_on must be sorted without repeats")
+
+
+@dataclass(frozen=True)
+class ZeroRateFact:
+    """AM-4: the zero rates of one price group. The fact exists only when at least one
+    established rate is KNOWN zero, and it implies neither FREE nor any assurance."""
+
+    offer_id: str
+    occurrence_index: int
+    group_index: int
+    zero_dimensions: tuple[Dimension, ...]
+    nonzero_known_dimensions: tuple[Dimension, ...]
+    unresolved_required_dimensions: tuple[Dimension, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_int("group_index", self.group_index)
+        names = ("zero_dimensions", "nonzero_known_dimensions", "unresolved_required_dimensions")
+        for name in names:
+            _require_tuple_of(name, getattr(self, name), Dimension)
+        if self.occurrence_index < 0 or self.group_index < 0:
+            raise ValueError("occurrence_index and group_index must be >= 0")
+        for name in names:
+            keys = [dimension_sort_key(item) for item in getattr(self, name)]
+            if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+                raise ValueError(f"{name} must be in dimension order without repeats")
+        if not self.zero_dimensions:
+            raise ValueError("a zero-rate fact has at least one zero dimension")
+        every = [item for name in names for item in getattr(self, name)]
+        if len(set(every)) != len(every):
+            raise ValueError("a dimension is in at most one of the three sets")
+
+
+@dataclass(frozen=True)
+class UnresolvedProgramFact:
+    """AM-7 §5: one program reference of an occurrence whose meaning is not established. It is
+    reported only: the offer is not split and nothing is merged."""
+
+    offer_id: str
+    occurrence_index: int
+    reference: str
+    kind: ProgramReferenceKind
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_nonblank("reference", self.reference)
+        _require_type("kind", self.kind, ProgramReferenceKind)
+        if self.occurrence_index < 0:
+            raise ValueError("occurrence_index must be >= 0")
+
+    @property
+    def code(self) -> str:
+        return PROGRAM_APPLICABILITY_UNRESOLVED
