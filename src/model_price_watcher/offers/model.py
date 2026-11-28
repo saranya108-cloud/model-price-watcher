@@ -929,3 +929,331 @@ class ObservedPriceChange:
     @property
     def label(self) -> str:
         return OBSERVED_PRICE_CHANGE_LABEL
+
+
+# --- Gate 1b U6a: component comparison and savings qualification (C.10, C.11, E.2–E.5; AM-10) ---
+
+EXECUTION_MODE_BATCH = "batch"
+EXECUTION_MODE_REALTIME = "realtime"
+SERVICE_TIER_STANDARD = "standard"
+ASSUMPTION_OTHER_CHARGES_UNRESOLVED = "other_charges_unresolved"
+
+
+class ComparisonStatus(enum.Enum):
+    """§E.2 statuses, in precedence order."""
+
+    NON_COMPARABLE = "non_comparable"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    CONDITIONALLY_COMPARABLE = "conditionally_comparable"
+    DIRECTLY_COMPARABLE = "directly_comparable"
+
+
+class ComparisonReason(enum.Enum):
+    """Why two components cannot be compared; declaration order is the report order. A reason
+    does not say which side raised it."""
+
+    DIMENSION_MISMATCH = "dimension_mismatch"
+    CURRENCY_MISMATCH = "currency_mismatch"
+    UNIT_KIND_MISMATCH = "unit_kind_mismatch"
+    MODEL_EQUIVALENCE_UNRESOLVED = "model_equivalence_unresolved"
+    VALUE_MISSING = "value_missing"
+    VALUE_NULL = "value_null"
+    VALUE_MALFORMED = "value_malformed"
+    VALUE_UNSUPPORTED = "value_unsupported"
+    VALUE_UNINTERPRETED = "value_uninterpreted"
+    VALUE_UNKNOWN = "value_unknown"
+    VALUE_NOT_REPRESENTED = "value_not_represented"
+    VALUE_NOT_PUBLISHED = "value_not_published"
+    VALUE_UNAVAILABLE = "value_unavailable"
+    VALUE_NOT_APPLICABLE = "value_not_applicable"
+    CURRENCY_UNKNOWN = "currency_unknown"
+    UNIT_UNKNOWN = "unit_unknown"
+    UNIT_SCALING_OUT_OF_RANGE = "unit_scaling_out_of_range"
+    REFERENCE_CLAIM_ROLE = "reference_claim_role"
+    NOT_CURRENT = "not_current"
+    STALE = "stale"
+    UNVERIFIABLE = "unverifiable"
+    NOT_APPLICABLE_NOW = "not_applicable_now"
+    RESTRICTION_UNRESOLVED = "restriction_unresolved"
+    SCHEDULE_EVALUATION_DEFERRED = "schedule_evaluation_deferred"
+    TERMS_UNRESOLVED = "terms_unresolved"
+    APPLICABILITY_UNRESOLVED = "applicability_unresolved"
+    CONTEXT_UNRESOLVED = "context_unresolved"
+
+
+class ComparisonCondition(enum.Enum):
+    """A known, stated difference between the two sides. A condition never hides an unknown."""
+
+    EXECUTION_MODE_DIFFERS = "execution_mode_differs"
+    SERVICE_TIER_DIFFERS = "service_tier_differs"
+    PRICING_VARIANT_DIFFERS = "pricing_variant_differs"
+    CONTEXT_BAND_DIFFERS = "context_band_differs"
+    REGION_DIFFERS = "region_differs"
+    DATA_RETENTION_DIFFERS = "data_retention_differs"
+    TIME_WINDOW_DIFFERS = "time_window_differs"
+    ROLE_DIFFERS = "role_differs"
+    CONDITIONS_DIFFER = "conditions_differ"
+    ELIGIBILITY_DIFFERS = "eligibility_differs"
+    USAGE_LIMITS_DIFFER = "usage_limits_differ"
+    PROGRAM_REFERENCES_DIFFER = "program_references_differ"
+
+
+class ComparisonDirection(enum.Enum):
+    """How the left amount stands against the right one."""
+
+    LOWER = "lower"
+    EQUAL = "equal"
+    HIGHER = "higher"
+
+
+_HARD_REASONS = frozenset({ComparisonReason.DIMENSION_MISMATCH, ComparisonReason.CURRENCY_MISMATCH,
+                           ComparisonReason.UNIT_KIND_MISMATCH})
+_COMPARABLE = frozenset({ComparisonStatus.CONDITIONALLY_COMPARABLE, ComparisonStatus.DIRECTLY_COMPARABLE})
+
+
+def _require_declaration_order(name: str, items: tuple, kind: type[enum.Enum]) -> None:
+    ranks = [list(kind).index(item) for item in items]
+    if any(later <= earlier for earlier, later in zip(ranks, ranks[1:])):
+        raise ValueError(f"{name} must be in declaration order without repeats")
+
+
+def comparison_status(reasons: tuple[ComparisonReason, ...],
+                      conditions: tuple[ComparisonCondition, ...]) -> ComparisonStatus:
+    """§E.2: a hard incompatibility, then any reason, then any condition."""
+    _require_tuple_of("reasons", reasons, ComparisonReason)
+    _require_tuple_of("conditions", conditions, ComparisonCondition)
+    if any(reason in _HARD_REASONS for reason in reasons):
+        return ComparisonStatus.NON_COMPARABLE
+    if reasons:
+        return ComparisonStatus.INSUFFICIENT_EVIDENCE
+    if conditions:
+        return ComparisonStatus.CONDITIONALLY_COMPARABLE
+    return ComparisonStatus.DIRECTLY_COMPARABLE
+
+
+@dataclass(frozen=True)
+class GroupRef:
+    """One price group of one occurrence of one offer."""
+
+    offer_id: str
+    occurrence_index: int
+    group_index: int
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_int("group_index", self.group_index)
+        if self.occurrence_index < 0 or self.group_index < 0:
+            raise ValueError("occurrence_index and group_index must be >= 0")
+
+
+@dataclass(frozen=True)
+class ComponentRef:
+    """A named component of a group; the group need not hold it."""
+
+    group: GroupRef
+    dimension: Dimension
+    role: CommercialRole
+
+    def __post_init__(self) -> None:
+        _require_type("group", self.group, GroupRef)
+        _require_type("dimension", self.dimension, Dimension)
+        _require_type("role", self.role, CommercialRole)
+
+
+@dataclass(frozen=True)
+class ComponentComparison:
+    """C.11: the comparison of two named components at ``evaluated_at``.
+
+    Orientation: ``delta`` is the right amount minus the left amount, and ``percentage`` is
+    the right-to-left change relative to the right amount, so a positive ``delta`` and a
+    positive ``percentage`` both mean the left side is lower. ``delta`` is exact or absent.
+    Direction, delta and percentage are given only when the status is comparable.
+    """
+
+    left: ComponentRef
+    right: ComponentRef
+    status: ComparisonStatus
+    reasons: tuple[ComparisonReason, ...]
+    conditions: tuple[ComparisonCondition, ...]
+    assumptions: tuple[str, ...]
+    direction: ComparisonDirection | None
+    delta: Decimal | None
+    percentage: Decimal | None
+    percentage_status: PercentageStatus | None
+    evaluated_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_type("left", self.left, ComponentRef)
+        _require_type("right", self.right, ComponentRef)
+        _require_type("status", self.status, ComparisonStatus)
+        _require_tuple_of("reasons", self.reasons, ComparisonReason)
+        _require_tuple_of("conditions", self.conditions, ComparisonCondition)
+        _require_tuple_of("assumptions", self.assumptions, str)
+        _require_optional_type("direction", self.direction, ComparisonDirection)
+        _require_optional_finite_decimal("delta", self.delta)
+        _require_optional_finite_decimal("percentage", self.percentage)
+        _require_optional_type("percentage_status", self.percentage_status, PercentageStatus)
+        _require_aware_time("evaluated_at", self.evaluated_at)
+        _require_declaration_order("reasons", self.reasons, ComparisonReason)
+        _require_declaration_order("conditions", self.conditions, ComparisonCondition)
+        if self.assumptions not in ((), (ASSUMPTION_OTHER_CHARGES_UNRESOLVED,)):
+            raise ValueError(f"assumptions must be () or ({ASSUMPTION_OTHER_CHARGES_UNRESOLVED!r},)")
+        if self.status is not comparison_status(self.reasons, self.conditions):
+            raise ValueError("status must be the comparison status of the reasons and conditions")
+        numbers = (self.direction, self.delta, self.percentage, self.percentage_status)
+        if self.status not in _COMPARABLE:
+            if any(item is not None for item in numbers):
+                raise ValueError(f"a {self.status.name} comparison carries no direction, delta or percentage")
+            return
+        if self.direction is None or self.percentage_status is None:
+            raise ValueError("a comparable result has a direction and a percentage status")
+        if self.percentage_status is PercentageStatus.UNKNOWN_PRICE:
+            raise ValueError("a comparable result has no UNKNOWN_PRICE percentage status")
+        exact = self.percentage_status in (PercentageStatus.EXACT, PercentageStatus.ROUNDED)
+        if (self.percentage is not None) != exact:
+            raise ValueError("a percentage is present exactly when its status is EXACT or ROUNDED")
+        if self.delta is not None:
+            sign_ok = {ComparisonDirection.LOWER: self.delta > 0, ComparisonDirection.EQUAL: self.delta == 0,
+                       ComparisonDirection.HIGHER: self.delta < 0}[self.direction]
+            if not sign_ok:
+                raise ValueError(f"delta has the wrong sign for direction {self.direction.name}")
+
+
+class SavingsQualifier(enum.Enum):
+    DISCOUNT_SAVINGS = "discount_savings"
+    PROMOTION_SAVINGS = "promotion_savings"
+    BATCH_SAVINGS = "batch_savings"
+    SERVICE_TIER_SAVINGS = "service_tier_savings"
+    TIME_WINDOW_SAVINGS = "time_window_savings"
+
+
+class SavingsOutcome(enum.Enum):
+    """§E.3 outcomes, in precedence order."""
+
+    NON_COMPARABLE = "non_comparable"
+    NOT_QUALIFIED = "not_qualified"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    QUALIFIED_WITH_CONDITIONS = "qualified_with_conditions"
+    QUALIFIED = "qualified"
+
+
+class SavingsReason(enum.Enum):
+    """The first two explain a NOT_QUALIFIED; each of the others blocks a positive outcome."""
+
+    KNOWN_HIGHER_COMPONENT = "known_higher_component"
+    NO_LOWER_COMPONENT = "no_lower_component"
+    QUALIFIER_SUBJECT_UNESTABLISHED = "qualifier_subject_unestablished"
+    COUNTERPART_APPLICABILITY_UNRESOLVED = "counterpart_applicability_unresolved"
+    PROMOTION_UNESTABLISHED = "promotion_unestablished"
+    OFFER_WIDE_CHARGE_UNRESOLVED = "offer_wide_charge_unresolved"
+    OTHER_CHARGES_UNRESOLVED = "other_charges_unresolved"
+    UNSUPPORTED_SCENARIO = "unsupported_scenario"
+
+
+DEFINING_DIFFERENCE = {
+    SavingsQualifier.DISCOUNT_SAVINGS: ComparisonCondition.ROLE_DIFFERS,
+    SavingsQualifier.PROMOTION_SAVINGS: ComparisonCondition.ROLE_DIFFERS,
+    SavingsQualifier.BATCH_SAVINGS: ComparisonCondition.EXECUTION_MODE_DIFFERS,
+    SavingsQualifier.SERVICE_TIER_SAVINGS: ComparisonCondition.SERVICE_TIER_DIFFERS,
+    SavingsQualifier.TIME_WINDOW_SAVINGS: ComparisonCondition.TIME_WINDOW_DIFFERS,
+}
+
+_EXPLAINING_REASONS = frozenset({SavingsReason.KNOWN_HIGHER_COMPONENT, SavingsReason.NO_LOWER_COMPONENT})
+
+
+def _decided_before_lower(component_results: tuple[ComponentComparison, ...],
+                          reasons: tuple[SavingsReason, ...]) -> bool:
+    """Whether steps (a) to (c) of AM-10 §4 decide the outcome."""
+    statuses = {item.status for item in component_results}
+    return (ComparisonStatus.NON_COMPARABLE in statuses
+            or any(item.direction is ComparisonDirection.HIGHER for item in component_results)
+            or ComparisonStatus.INSUFFICIENT_EVIDENCE in statuses
+            or any(reason not in _EXPLAINING_REASONS for reason in reasons))
+
+
+def savings_outcome(component_results: tuple[ComponentComparison, ...], reasons: tuple[SavingsReason, ...],
+                    conditions: tuple[ComparisonCondition, ...]) -> SavingsOutcome:
+    """The AM-10 §4 decision procedure, steps (a) to (f) in order. Only a comparable result has a
+    direction, so only a validly comparable component can disqualify (step b)."""
+    _require_tuple_of("component_results", component_results, ComponentComparison)
+    _require_tuple_of("reasons", reasons, SavingsReason)
+    _require_tuple_of("conditions", conditions, ComparisonCondition)
+    if not component_results:
+        raise ValueError("component_results must not be empty")
+    if any(item.status is ComparisonStatus.NON_COMPARABLE for item in component_results):
+        return SavingsOutcome.NON_COMPARABLE                                            # (a)
+    if any(item.direction is ComparisonDirection.HIGHER for item in component_results):
+        return SavingsOutcome.NOT_QUALIFIED                                             # (b)
+    if any(item.status is ComparisonStatus.INSUFFICIENT_EVIDENCE for item in component_results) \
+            or any(reason not in _EXPLAINING_REASONS for reason in reasons):
+        return SavingsOutcome.INSUFFICIENT_EVIDENCE                                     # (c)
+    if not any(item.direction is ComparisonDirection.LOWER for item in component_results):
+        return SavingsOutcome.NOT_QUALIFIED                                             # (d)
+    if conditions:
+        return SavingsOutcome.QUALIFIED_WITH_CONDITIONS                                 # (e)
+    return SavingsOutcome.QUALIFIED                                                     # (f)
+
+
+@dataclass(frozen=True)
+class SavingsQualification:
+    """C.10: whether ``candidate`` qualifies as a saving against ``reference`` under ``qualifier``.
+
+    AM-10 §5: NOT_QUALIFIED means only that componentwise dominance fails; it never says the
+    candidate costs more overall. ``conditions`` are the component results' conditions without
+    the qualifier's defining difference.
+    """
+
+    qualifier: SavingsQualifier
+    candidate: GroupRef
+    reference: GroupRef
+    scope: tuple[Dimension, ...]
+    component_results: tuple[ComponentComparison, ...]
+    outcome: SavingsOutcome
+    conditions: tuple[ComparisonCondition, ...]
+    reasons: tuple[SavingsReason, ...]
+    evaluated_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_type("qualifier", self.qualifier, SavingsQualifier)
+        _require_type("candidate", self.candidate, GroupRef)
+        _require_type("reference", self.reference, GroupRef)
+        _require_tuple_of("scope", self.scope, Dimension)
+        _require_tuple_of("component_results", self.component_results, ComponentComparison)
+        _require_type("outcome", self.outcome, SavingsOutcome)
+        _require_tuple_of("conditions", self.conditions, ComparisonCondition)
+        _require_tuple_of("reasons", self.reasons, SavingsReason)
+        _require_aware_time("evaluated_at", self.evaluated_at)
+        _require_declaration_order("conditions", self.conditions, ComparisonCondition)
+        _require_declaration_order("reasons", self.reasons, SavingsReason)
+        if not self.scope or len(set(self.scope)) != len(self.scope):
+            raise ValueError("scope must name at least one dimension, each once")
+        if len(self.component_results) != len(self.scope):
+            raise ValueError("there is exactly one component result per scoped dimension")
+        for dimension, item in zip(self.scope, self.component_results):
+            if item.left.dimension != dimension or item.right.dimension != dimension:
+                raise ValueError("component results follow the scope, one dimension each")
+            if item.left.group != self.candidate or item.right.group != self.reference:
+                raise ValueError("each component result compares the candidate (left) with the reference (right)")
+            if item.evaluated_at != self.evaluated_at:
+                raise ValueError("each component result is evaluated at the qualification's time")
+        defining = DEFINING_DIFFERENCE[self.qualifier]
+        expected = {condition for item in self.component_results for condition in item.conditions} - {defining}
+        if set(self.conditions) != expected:
+            raise ValueError("conditions must be the results' conditions without the defining difference")
+        higher = any(item.direction is ComparisonDirection.HIGHER for item in self.component_results)
+        if (SavingsReason.KNOWN_HIGHER_COMPONENT in self.reasons) != higher:
+            raise ValueError("KNOWN_HIGHER_COMPONENT is present exactly when a result is HIGHER")
+        others = tuple(reason for reason in self.reasons if reason is not SavingsReason.NO_LOWER_COMPONENT)
+        step_d = not _decided_before_lower(self.component_results, others) and not any(
+            item.direction is ComparisonDirection.LOWER for item in self.component_results)
+        if (SavingsReason.NO_LOWER_COMPONENT in self.reasons) != step_d:
+            raise ValueError("NO_LOWER_COMPONENT is present exactly when step (d) decides")
+        if self.outcome is not savings_outcome(self.component_results, self.reasons, self.conditions):
+            raise ValueError("outcome must be the AM-10 §4 outcome of the record's own fields")
+
+    @property
+    def component_reasons(self) -> tuple[ComparisonReason, ...]:
+        """Every reason of every component result, once each, in declaration order."""
+        found = {reason for item in self.component_results for reason in item.reasons}
+        return tuple(reason for reason in ComparisonReason if reason in found)
