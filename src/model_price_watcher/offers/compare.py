@@ -349,3 +349,152 @@ def compare_offer_component(left: GroupSubject, right: GroupSubject, *, left_dim
     require_now(now)
     required = frozenset(left.rules.component_requirements) | frozenset(right.rules.component_requirements)
     return _compare(left, right, left_dimension, left_role, right_dimension, right_role, now, required)
+
+
+# --- Savings qualification (§E.3; AM-10 §1–§6) ---
+
+from .model import (  # noqa: E402  (the savings names, imported beside the code that uses them)
+    DEFINING_DIFFERENCE, EXECUTION_MODE_BATCH, EXECUTION_MODE_REALTIME, SERVICE_TIER_STANDARD,
+    ProgramReferenceKind, SavingsQualification, SavingsOutcome, SavingsReason, TimeRestrictionKind, savings_outcome,
+)
+
+_ROLE_PAIR_QUALIFIERS = frozenset({SavingsQualifier.DISCOUNT_SAVINGS, SavingsQualifier.PROMOTION_SAVINGS})
+_CHARGE_ROLES = frozenset({CommercialRole.LIST, CommercialRole.EFFECTIVE})
+_KIND_ORDER = {kind: index for index, kind in enumerate(DimensionKind)}
+
+
+def _is_known_text(value, text: str) -> bool:
+    """A KNOWN exact ``str`` equal to ``text``; a KNOWN value of another type never matches."""
+    return value.state is ValueState.KNOWN and type(value.value) is str and value.value == text
+
+
+def _scope(candidate: GroupSubject, reference: GroupSubject) -> tuple[Dimension, ...]:
+    """K28: both sides' required dimensions and every charge component's dimension, in order."""
+    found = set(candidate.rules.required_dimensions) | set(reference.rules.required_dimensions)
+    for side in (candidate, reference):
+        found.update(component.dimension for component in side.group.components
+                     if component.commercial_role in _CHARGE_ROLES)
+    return tuple(sorted(found, key=lambda dimension: (_KIND_ORDER[dimension.kind], dimension.other or "")))
+
+
+def _payable_role(group: PriceGroup, dimension: Dimension) -> CommercialRole:
+    """K29: EFFECTIVE where the group has an EFFECTIVE component for the dimension, else LIST."""
+    if _find(group, dimension, CommercialRole.EFFECTIVE) is not None:
+        return CommercialRole.EFFECTIVE
+    return CommercialRole.LIST
+
+
+def _subject_reasons(qualifier: SavingsQualifier, candidate: GroupSubject, reference: GroupSubject,
+                     now: datetime) -> set[SavingsReason]:
+    """K32: whether the candidate is the qualifier's subject and the reference its counterpart."""
+    reasons = set()
+    mine, theirs = candidate.group.applicability, reference.group.applicability
+    if qualifier is SavingsQualifier.BATCH_SAVINGS:
+        if not _is_known_text(mine.execution_mode, EXECUTION_MODE_BATCH):
+            reasons.add(SavingsReason.QUALIFIER_SUBJECT_UNESTABLISHED)
+        if not (_is_known_text(theirs.execution_mode, EXECUTION_MODE_REALTIME)
+                and _is_known_text(theirs.service_tier, SERVICE_TIER_STANDARD)):
+            reasons.add(SavingsReason.COUNTERPART_APPLICABILITY_UNRESOLVED)
+    elif qualifier is SavingsQualifier.SERVICE_TIER_SAVINGS:
+        tier = mine.service_tier
+        if not (tier.state is ValueState.KNOWN and type(tier.value) is str and tier.value != SERVICE_TIER_STANDARD):
+            reasons.add(SavingsReason.QUALIFIER_SUBJECT_UNESTABLISHED)
+        modes = (mine.execution_mode, theirs.execution_mode)
+        same_mode = (all(mode.state is ValueState.KNOWN for mode in modes)
+                     and _same_known(modes[0].value, modes[1].value))
+        if not _is_known_text(theirs.service_tier, SERVICE_TIER_STANDARD) or not same_mode:
+            reasons.add(SavingsReason.COUNTERPART_APPLICABILITY_UNRESOLVED)
+    elif qualifier is SavingsQualifier.TIME_WINDOW_SAVINGS:
+        restriction = mine.time_restriction
+        if (restriction.kind not in (TimeRestrictionKind.BOUNDED, TimeRestrictionKind.RECURRING)
+                or evaluate_restriction(restriction, now) is ApplicabilityState.NO_DECLARED_RESTRICTION):
+            reasons.add(SavingsReason.QUALIFIER_SUBJECT_UNESTABLISHED)
+        if evaluate_restriction(theirs.time_restriction, now) is not ApplicabilityState.NO_DECLARED_RESTRICTION:
+            reasons.add(SavingsReason.COUNTERPART_APPLICABILITY_UNRESOLVED)
+    elif qualifier is SavingsQualifier.PROMOTION_SAVINGS:
+        if not any(item.kind is ProgramReferenceKind.PROMOTION and item.established_meaning is True
+                   for item in candidate.state.program_references):
+            reasons.add(SavingsReason.PROMOTION_UNESTABLISHED)
+    return reasons
+
+
+def _excludes(first: PriceGroup, second: PriceGroup) -> bool:
+    """One group is known to exclude another when an attribute is KNOWN on both and different."""
+    for name in ATTRIBUTES:
+        mine, theirs = getattr(first.applicability, name), getattr(second.applicability, name)
+        if mine.state is ValueState.KNOWN and theirs.state is ValueState.KNOWN \
+                and not _same_known(mine.value, theirs.value):
+            return True
+    return False
+
+
+def _offer_wide_charge(side: GroupSubject, other: GroupSubject) -> bool:
+    """K33: another group of the side's state holds a charge and is not known to exclude its group.
+    The other side's own group is never counted."""
+    for index, group in enumerate(side.state.price_groups):
+        if index == side.group_index:
+            continue
+        if GroupRef(side.offer.offer_id, side.occurrence_index, index) == other.ref:
+            continue
+        if any(component.commercial_role in _CHARGE_ROLES for component in group.components) \
+                and not _excludes(group, side.group):
+            return True
+    return False
+
+
+def qualify_savings(qualifier: SavingsQualifier, candidate: GroupSubject, reference: GroupSubject, *,
+                    now: datetime) -> SavingsQualification:
+    """Whether ``candidate`` qualifies as a saving against ``reference`` under ``qualifier`` (§E.3).
+
+    What is compared, per scoped dimension, with the candidate on the left: for DISCOUNT_SAVINGS
+    and PROMOTION_SAVINGS, the one price group's EFFECTIVE component against its LIST component
+    (so both roles are required); for BATCH_SAVINGS, SERVICE_TIER_SAVINGS and TIME_WINDOW_SAVINGS,
+    each side's payable component, which is EFFECTIVE where that side's group has one for the
+    dimension and LIST otherwise. Every reason found is kept, whatever the outcome.
+    """
+    _require_type("qualifier", qualifier, SavingsQualifier)
+    _require_type("candidate", candidate, GroupSubject)
+    _require_type("reference", reference, GroupSubject)
+    require_now(now)
+    role_pair = qualifier in _ROLE_PAIR_QUALIFIERS
+    if role_pair and candidate.ref != reference.ref:
+        raise ValueError(f"{qualifier.name} compares the two roles of one price group")
+    if not role_pair and candidate.ref == reference.ref:
+        raise ValueError(f"{qualifier.name} compares two different price groups")
+
+    scope = _scope(candidate, reference)
+    required = (frozenset(candidate.rules.component_requirements) | frozenset(reference.rules.component_requirements)
+                | frozenset(candidate.rules.requirements_for(qualifier))
+                | frozenset(reference.rules.requirements_for(qualifier)))
+    results = []
+    for dimension in scope:
+        if role_pair:
+            roles = (CommercialRole.EFFECTIVE, CommercialRole.LIST)
+        else:
+            roles = (_payable_role(candidate.group, dimension), _payable_role(reference.group, dimension))
+        results.append(_compare(candidate, reference, dimension, roles[0], dimension, roles[1], now, required))
+    results = tuple(results)
+
+    defining = DEFINING_DIFFERENCE[qualifier]
+    found = {condition for item in results for condition in item.conditions} - {defining}
+    conditions = tuple(condition for condition in ComparisonCondition if condition in found)
+
+    reasons = _subject_reasons(qualifier, candidate, reference, now)
+    supported = set(candidate.rules.scenarios_for(qualifier)) & set(reference.rules.scenarios_for(qualifier))
+    if any(condition not in supported for condition in conditions):
+        reasons.add(SavingsReason.UNSUPPORTED_SCENARIO)
+    if _offer_wide_charge(candidate, reference) or _offer_wide_charge(reference, candidate):
+        reasons.add(SavingsReason.OFFER_WIDE_CHARGE_UNRESOLVED)
+    fields = candidate.state.uninterpreted + reference.state.uninterpreted
+    if any(field.field_class is FieldClass.CHARGE_POSSIBLE for field in fields):
+        reasons.add(SavingsReason.OTHER_CHARGES_UNRESOLVED)
+    higher = any(item.direction is ComparisonDirection.HIGHER for item in results)
+    if higher:
+        reasons.add(SavingsReason.KNOWN_HIGHER_COMPONENT)
+    ordered = tuple(reason for reason in SavingsReason if reason in reasons)
+    # Step (d) decides exactly when the outcome is NOT_QUALIFIED with no HIGHER result (step b).
+    if not higher and savings_outcome(results, ordered, conditions) is SavingsOutcome.NOT_QUALIFIED:
+        reasons.add(SavingsReason.NO_LOWER_COMPONENT)
+        ordered = tuple(reason for reason in SavingsReason if reason in reasons)
+    return SavingsQualification(qualifier, candidate.ref, reference.ref, scope, results,
+                                savings_outcome(results, ordered, conditions), conditions, ordered, now)

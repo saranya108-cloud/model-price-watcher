@@ -9,7 +9,7 @@ from pathlib import Path
 
 from model_price_watcher.offers import compare
 from model_price_watcher.offers.compare import (
-    ATTRIBUTES, ComparisonRules, GroupSubject, compare_offer_component, uniform_rules,
+    ATTRIBUTES, ComparisonRules, GroupSubject, compare_offer_component, qualify_savings, uniform_rules,
 )
 from model_price_watcher.offers.identity import build_offer_state, offer_id, uninterpreted_field
 from model_price_watcher.offers.model import (
@@ -560,6 +560,447 @@ class ComponentComparisonTests(unittest.TestCase):
         self.assertEqual([ast.unparse(handler.type) for handler in handlers], ["DecimalException"] * 2)
         calls = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
         self.assertFalse(calls & {"isinstance", "float", "print", "open"})
+
+
+def rules_with(*scenarios, requirements=("execution_mode", "service_tier")):
+    return uniform_rules((DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS), requirements, scenarios)
+
+
+def batch(candidate_group, reference_group=None, *others, rules=RULES, now=NOW, **content):
+    """BATCH_SAVINGS between two groups of one offer; the reference defaults to realtime 2 and 6."""
+    made = offer(candidate_group, reference_group or group(), *others, **content)
+    return qualify_savings(Q.BATCH_SAVINGS, subject(made, candidate_group.applicability, rules=rules),
+                           subject(made, (reference_group or group()).applicability, rules=rules), now=now)
+
+
+def facts(result):
+    return (result.outcome, result.reasons, result.conditions, result.component_reasons)
+
+
+def directions(result):
+    return tuple(item.direction for item in result.component_results)
+
+
+class SavingsQualificationTests(unittest.TestCase):
+    def test_a_lower_batch_rate_qualifies(self):
+        result = batch(group(BATCH, "1", "6"))
+        self.assertEqual(facts(result), (O.QUALIFIED, (), (), ()))
+        self.assertEqual((result.qualifier, result.scope, result.evaluated_at), (Q.BATCH_SAVINGS, (IN, OUT), NOW))
+        self.assertEqual(directions(result), (D.LOWER, D.EQUAL))
+        self.assertEqual([item.percentage for item in result.component_results], [Decimal("50"), Decimal("0")])
+        for item in result.component_results:
+            self.assertEqual((item.left.group, item.right.group), (result.candidate, result.reference))
+            self.assertEqual((item.status, item.conditions, item.left.role, item.right.role),
+                             (S.CONDITIONALLY_COMPARABLE, (C.EXECUTION_MODE_DIFFERS,), LIST, LIST))
+        self.assertNotEqual(result.candidate, result.reference)
+        self.assertEqual(result.candidate.offer_id, result.reference.offer_id)
+        self.assertEqual(facts(batch(group(BATCH, "1", "5"))), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(facts(batch(group(BATCH, "0", "0"))), (O.QUALIFIED, (), (), ()))
+
+    def test_nothing_lower_is_not_qualified(self):
+        result = batch(group(BATCH, "2", "6.0"))
+        self.assertEqual(facts(result), (O.NOT_QUALIFIED, (SR.NO_LOWER_COMPONENT,), (), ()))
+        self.assertEqual(directions(result), (D.EQUAL, D.EQUAL))
+
+    def test_cs7_a_known_higher_component_disqualifies(self):
+        result = batch(group(BATCH, "1", "7"))
+        self.assertEqual(facts(result), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), ()))
+        self.assertEqual(directions(result), (D.LOWER, D.HIGHER))
+        unknown_too = batch(group(BATCH, "1", "7", comp(CACHED, unknown("u"))),
+                            group(REALTIME, "2", "6", comp(CACHED, "1")))
+        self.assertEqual(facts(unknown_too), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), (R.VALUE_UNKNOWN,)))
+        self.assertEqual(unknown_too.scope, (IN, OUT, CACHED))
+
+    def test_cs2_cs12_cs13_unknown_values_block_only_positive_claims(self):
+        lower = batch(group(BATCH, "1", unknown("u")))
+        self.assertEqual(facts(lower), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_UNKNOWN,)))
+        self.assertEqual(directions(lower), (D.LOWER, None))
+        self.assertIs(lower.component_results[0].status, S.CONDITIONALLY_COMPARABLE)
+        equal = batch(group(BATCH, "2", unknown("u")))
+        self.assertEqual(facts(equal), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_UNKNOWN,)))
+        higher = batch(group(BATCH, "3", unknown("u")))
+        self.assertEqual(facts(higher), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), (R.VALUE_UNKNOWN,)))
+        reference_unknown = batch(group(BATCH, "3", "6"), group(REALTIME, "2", null()))
+        self.assertEqual(facts(reference_unknown),
+                         (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), (R.VALUE_NULL,)))
+
+    def test_a_higher_amount_disqualifies_only_when_validly_comparable(self):
+        stale = batch(group(BATCH, "3", "6"), now=T0 + timedelta(hours=24))
+        self.assertEqual(facts(stale), (O.INSUFFICIENT_EVIDENCE, (), (), (R.STALE,)))
+        self.assertEqual(directions(stale), (None, None))
+        terms = batch(group(BATCH, "3", "6"), uninterpreted=(uninterpreted_field("$.x", "0"),))
+        self.assertEqual(facts(terms), (O.INSUFFICIENT_EVIDENCE, (), (), (R.TERMS_UNRESOLVED,)))
+        absent = offer(group(BATCH, "3", "6"), group(), presence=Presence.ABSENT_FROM_LATEST)
+        result = qualify_savings(Q.BATCH_SAVINGS, subject(absent, BATCH), subject(absent, REALTIME), now=NOW)
+        self.assertEqual(facts(result), (O.INSUFFICIENT_EVIDENCE, (), (), (R.NOT_CURRENT,)))
+
+    def test_cs6_the_counterpart_must_be_established(self):
+        bare = Applicability.unrepresented()
+        result = batch(group(BATCH, "1"), group(bare))
+        self.assertEqual(facts(result), (O.INSUFFICIENT_EVIDENCE, (SR.COUNTERPART_APPLICABILITY_UNRESOLVED,), (),
+                                         (R.APPLICABILITY_UNRESOLVED,)))
+        flex = batch(group(BATCH, "1"), group(applies(tier="flex")))
+        self.assertEqual(facts(flex), (O.INSUFFICIENT_EVIDENCE,
+                                       (SR.COUNTERPART_APPLICABILITY_UNRESOLVED, SR.UNSUPPORTED_SCENARIO),
+                                       (C.SERVICE_TIER_DIFFERS,), ()))
+        other_mode = batch(group(BATCH, "1"), group(applies("deferred")))
+        self.assertEqual(facts(other_mode), (O.INSUFFICIENT_EVIDENCE, (SR.COUNTERPART_APPLICABILITY_UNRESOLVED,), (),
+                                             ()))
+        not_batch = batch(group(applies("deferred"), "1"))
+        self.assertEqual(facts(not_batch), (O.INSUFFICIENT_EVIDENCE, (SR.QUALIFIER_SUBJECT_UNESTABLISHED,), (), ()))
+        upper = batch(group(applies("BATCH"), "1"))
+        self.assertEqual(upper.reasons, (SR.QUALIFIER_SUBJECT_UNESTABLISHED,))
+        higher = batch(group(BATCH, "3"), group(applies("deferred")))
+        self.assertEqual(facts(higher), (O.NOT_QUALIFIED,
+                                         (SR.KNOWN_HIGHER_COMPONENT, SR.COUNTERPART_APPLICABILITY_UNRESOLVED), (), ()))
+
+    def test_cs3_an_unresolved_possible_charge_blocks_savings(self):
+        fee = uninterpreted_field("$.pricing.request", "0.01", FieldClass.CHARGE_POSSIBLE)
+        result = batch(group(BATCH, "1"), uninterpreted=(fee,))
+        self.assertEqual(facts(result), (O.INSUFFICIENT_EVIDENCE, (SR.OTHER_CHARGES_UNRESOLVED,), (), ()))
+        for item in result.component_results:
+            self.assertEqual((item.status, item.assumptions), (S.CONDITIONALLY_COMPARABLE, ("other_charges_unresolved",)))
+        self.assertEqual(directions(result), (D.LOWER, D.EQUAL))
+
+    def test_cs14_an_offer_wide_charge_is_in_scope(self):
+        bare = Applicability.unrepresented()
+        fee = PriceGroup(bare, (comp(REQUEST, "0.01"),))
+        result = batch(group(BATCH, "1"), None, fee)
+        self.assertEqual(facts(result), (O.INSUFFICIENT_EVIDENCE, (SR.OFFER_WIDE_CHARGE_UNRESOLVED,), (), ()))
+        self.assertEqual(result.scope, (IN, OUT))
+        unknown_fee = PriceGroup(bare, (comp(REQUEST, unknown("u"), EFFECTIVE),))
+        self.assertEqual(batch(group(BATCH, "1"), None, unknown_fee).reasons, (SR.OFFER_WIDE_CHARGE_UNRESOLVED,))
+        half = PriceGroup(applies("batch", None), (comp(REQUEST, "0.01"),))
+        self.assertEqual(batch(group(BATCH, "1"), None, half).reasons, (SR.OFFER_WIDE_CHARGE_UNRESOLVED,))
+        elsewhere = PriceGroup(applies(region="eu"), (comp(REQUEST, "0.01"),))
+        self.assertEqual(batch(group(applies("batch", region="us"), "1"), group(applies(region="us")),
+                               elsewhere).reasons, ())
+        one_side = batch(group(applies("batch", region="us"), "1"), group(), elsewhere)
+        self.assertEqual(one_side.reasons, (SR.OFFER_WIDE_CHARGE_UNRESOLVED,))
+        for harmless in (PriceGroup(applies(tier="flex"), (comp(REQUEST, "0.01"),)),
+                         PriceGroup(bare, (comp(REQUEST, "0.01", CLAIM),)), PriceGroup(bare, ())):
+            with self.subTest(group=harmless.applicability.service_tier.state.name, size=len(harmless.components)):
+                self.assertEqual(facts(batch(group(BATCH, "1"), None, harmless)), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(facts(batch(group(BATCH, "3"), None, fee)),
+                         (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT, SR.OFFER_WIDE_CHARGE_UNRESOLVED), (), ()))
+        sibling = offer(group(BATCH, "1"), discriminator=ProductDiscriminator(
+            DiscriminatorKind.EXECUTION_MODE_PRODUCT, "batch"))
+        for groups, expected in (((group(),), ()), ((group(), fee), (SR.OFFER_WIDE_CHARGE_UNRESOLVED,))):
+            other = offer(*groups)
+            across = qualify_savings(Q.BATCH_SAVINGS, subject(sibling), subject(other, REALTIME), now=NOW)
+            self.assertEqual(across.reasons, expected)
+            self.assertNotEqual(across.candidate.offer_id, across.reference.offer_id)
+        two = offer(group(BATCH, "1"), group(applies("batch", "flex"), "1"), discriminator=ProductDiscriminator(
+            DiscriminatorKind.EXECUTION_MODE_PRODUCT, "batch"))
+        candidate, reference = subject(two, BATCH), subject(offer(group(), fee), REALTIME)
+        self.assertEqual((candidate.group_index, reference.group_index), (1, 0))
+        self.assertEqual(reference.state.price_groups[1], fee)
+        self.assertEqual(qualify_savings(Q.BATCH_SAVINGS, candidate, reference, now=NOW).reasons,
+                         (SR.OFFER_WIDE_CHARGE_UNRESOLVED,))
+        self.assertEqual(qualify_savings(Q.BATCH_SAVINGS, candidate, subject(offer()), now=NOW).reasons, ())
+
+    def test_cs16_a_difference_outside_the_supported_scenarios_never_qualifies(self):
+        candidate, reference = group(applies("batch", region="eu"), "1"), group(applies(region="us"))
+        unsupported_result = batch(candidate, reference)
+        self.assertEqual(facts(unsupported_result),
+                         (O.INSUFFICIENT_EVIDENCE, (SR.UNSUPPORTED_SCENARIO,), (C.REGION_DIFFERS,), ()))
+        supported = batch(candidate, reference, rules=rules_with(C.REGION_DIFFERS))
+        self.assertEqual(facts(supported), (O.QUALIFIED_WITH_CONDITIONS, (), (C.REGION_DIFFERS,), ()))
+        self.assertEqual(directions(supported), (D.LOWER, D.EQUAL))
+        other = batch(candidate, reference, rules=rules_with(C.CONTEXT_BAND_DIFFERS, C.EXECUTION_MODE_DIFFERS))
+        self.assertEqual(facts(other), (O.INSUFFICIENT_EVIDENCE, (SR.UNSUPPORTED_SCENARIO,), (C.REGION_DIFFERS,), ()))
+        made = offer(candidate, reference)
+        for rules in ((rules_with(C.REGION_DIFFERS), RULES), (RULES, rules_with(C.REGION_DIFFERS))):
+            one_sided = qualify_savings(Q.BATCH_SAVINGS, subject(made, candidate.applicability, rules=rules[0]),
+                                        subject(made, reference.applicability, rules=rules[1]), now=NOW)
+            self.assertEqual(one_sided.reasons, (SR.UNSUPPORTED_SCENARIO,))
+        per_qualifier = dataclasses.replace(RULES, supported_scenarios=tuple(
+            (q, (C.REGION_DIFFERS,) if q is Q.SERVICE_TIER_SAVINGS else ()) for q in Q))
+        self.assertEqual(batch(candidate, reference, rules=per_qualifier).reasons, (SR.UNSUPPORTED_SCENARIO,))
+        higher = batch(group(applies("batch", region="eu"), "3"), reference)
+        self.assertEqual(facts(higher), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT, SR.UNSUPPORTED_SCENARIO),
+                                         (C.REGION_DIFFERS,), ()))
+        nothing_lower = batch(group(applies("batch", region="eu"), "2"), reference,
+                              rules=rules_with(C.REGION_DIFFERS))
+        self.assertEqual(facts(nothing_lower), (O.NOT_QUALIFIED, (SR.NO_LOWER_COMPONENT,), (C.REGION_DIFFERS,), ()))
+        unresolved = batch(group(BATCH, "1"), conditions=(Condition("tier", unknown("u")),))
+        self.assertEqual(facts(unresolved), (O.QUALIFIED, (), (), ()))
+
+    def test_the_payable_role_is_effective_where_there_is_one(self):
+        candidate = group(BATCH, "2", "6", comp(IN, "1", EFFECTIVE))
+        result = batch(candidate, rules=rules_with(C.ROLE_DIFFERS))
+        self.assertEqual(facts(result), (O.QUALIFIED_WITH_CONDITIONS, (), (C.ROLE_DIFFERS,), ()))
+        self.assertEqual([(item.left.role, item.right.role, item.conditions) for item in result.component_results],
+                         [(EFFECTIVE, LIST, (C.EXECUTION_MODE_DIFFERS, C.ROLE_DIFFERS)),
+                          (LIST, LIST, (C.EXECUTION_MODE_DIFFERS,))])
+        self.assertEqual(batch(candidate).reasons, (SR.UNSUPPORTED_SCENARIO,))
+        both = batch(candidate, group(REALTIME, "2", "6", comp(IN, "1.5", EFFECTIVE)))
+        self.assertEqual(facts(both), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(both.component_results[0].percentage_status, PercentageStatus.ROUNDED)
+
+    def test_scope(self):
+        fee = batch(group(BATCH, "1", "6", comp(REQUEST, "0.01")))
+        self.assertEqual(fee.scope, (IN, OUT, REQUEST))
+        self.assertEqual(facts(fee), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_NOT_REPRESENTED,)))
+        self.assertEqual([item.status for item in fee.component_results],
+                         [S.CONDITIONALLY_COMPARABLE, S.CONDITIONALLY_COMPARABLE, S.INSUFFICIENT_EVIDENCE])
+        reference_fee = batch(group(BATCH, "1"), group(REALTIME, "2", "6", comp(REQUEST, unknown("u"))))
+        self.assertEqual((reference_fee.scope, reference_fee.component_reasons),
+                         ((IN, OUT, REQUEST), (R.VALUE_UNKNOWN, R.VALUE_NOT_REPRESENTED)))
+        input_only = batch(group(BATCH, "1", None), group(REALTIME, "2", None))
+        self.assertEqual(input_only.scope, (IN, OUT))
+        self.assertEqual(facts(input_only), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_NOT_REPRESENTED,)))
+        narrow = uniform_rules((DimensionKind.INPUT_TOKENS,), ("execution_mode", "service_tier"), ())
+        self.assertEqual(facts(batch(group(BATCH, "1", None), group(REALTIME, "2", None), rules=narrow)),
+                         (O.QUALIFIED, (), (), ()))
+        made = offer(group(BATCH, "1", None), group(REALTIME, "2", None))
+        mixed = qualify_savings(Q.BATCH_SAVINGS, subject(made, BATCH, rules=narrow), subject(made, REALTIME), now=NOW)
+        self.assertEqual(mixed.scope, (IN, OUT))
+        mixed = qualify_savings(Q.BATCH_SAVINGS, subject(made, BATCH), subject(made, REALTIME, rules=narrow), now=NOW)
+        self.assertEqual(mixed.scope, (IN, OUT))
+        claim = batch(group(BATCH, "1", "6", comp(CACHED, "0.1", CLAIM)))
+        self.assertEqual((claim.scope, claim.outcome), ((IN, OUT), O.QUALIFIED))
+        names = [Dimension(DimensionKind.OTHER, name) for name in "fbdaec"]
+        image = Dimension(DimensionKind.IMAGE, None)
+        ordered = batch(group(BATCH, "1", "6", comp(REQUEST, "1"), comp(CACHED, "1"),
+                              *(comp(name, "1") for name in names)),
+                        group(REALTIME, "2", "6", comp(image, "1")))
+        self.assertEqual(ordered.scope, (IN, OUT, CACHED, REQUEST, image,
+                                         *sorted(names, key=lambda item: item.other)))
+
+    def test_non_comparable_wins(self):
+        euros = group(REALTIME, "2", None, comp(OUT, "6", currency=known("EUR")))
+        result = batch(group(BATCH, "3"), euros)
+        self.assertEqual(facts(result), (O.NON_COMPARABLE, (SR.KNOWN_HIGHER_COMPONENT,), (), (R.CURRENCY_MISMATCH,)))
+        self.assertEqual(directions(result), (D.HIGHER, None))
+
+    def test_service_tier_savings(self):
+        flex = applies(tier="flex")
+
+        def tier(candidate_group, reference_group=None, **kwargs):
+            made = offer(candidate_group, reference_group or group())
+            return qualify_savings(Q.SERVICE_TIER_SAVINGS, subject(made, candidate_group.applicability, **kwargs),
+                                   subject(made, (reference_group or group()).applicability, **kwargs), now=NOW)
+
+        result = tier(group(flex, "1"))
+        self.assertEqual(facts(result), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(result.component_results[0].conditions, (C.SERVICE_TIER_DIFFERS,))
+        self.assertEqual(facts(tier(group(applies("batch", "flex"), "1"), group(BATCH))), (O.QUALIFIED, (), (), ()))
+        other_mode = tier(group(applies("batch", "flex"), "1"))
+        self.assertEqual(facts(other_mode), (O.INSUFFICIENT_EVIDENCE,
+                                             (SR.COUNTERPART_APPLICABILITY_UNRESOLVED, SR.UNSUPPORTED_SCENARIO),
+                                             (C.EXECUTION_MODE_DIFFERS,), ()))
+        not_standard = tier(group(flex, "1"), group(applies(tier="priority")))
+        self.assertEqual(not_standard.reasons, (SR.COUNTERPART_APPLICABILITY_UNRESOLVED,))
+        standard_candidate = tier(group(REALTIME, "1"), group(flex))
+        self.assertEqual(standard_candidate.reasons, (SR.QUALIFIER_SUBJECT_UNESTABLISHED,
+                                                      SR.COUNTERPART_APPLICABILITY_UNRESOLVED))
+        loose = uniform_rules((DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS), (), ())
+        no_mode = tier(group(applies(None, "flex"), "1"), group(applies(None)), rules=loose)
+        self.assertEqual(facts(no_mode), (O.INSUFFICIENT_EVIDENCE, (SR.COUNTERPART_APPLICABILITY_UNRESOLVED,), (), ()))
+        no_tier = tier(group(applies("batch", None), "1"), rules=loose)
+        self.assertEqual(no_tier.reasons, (SR.QUALIFIER_SUBJECT_UNESTABLISHED, SR.COUNTERPART_APPLICABILITY_UNRESOLVED,
+                                           SR.UNSUPPORTED_SCENARIO))
+
+    def test_time_window_savings_and_cs11(self):
+        window = TimeRestriction.bounded(known(T0), known(END), missing())
+
+        def timed(restriction, amount="1", *, reference=None, now=NOW, observed_at=T0):
+            candidate = group(applies(time=restriction), amount)
+            made = offer(candidate, reference or group(), observed_at=observed_at)
+            return qualify_savings(Q.TIME_WINDOW_SAVINGS, subject(made, candidate.applicability),
+                                   subject(made, (reference or group()).applicability), now=now)
+
+        result = timed(window)
+        self.assertEqual(facts(result), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(result.component_results[0].conditions, (C.TIME_WINDOW_DIFFERS,))
+        last = timed(window, now=END - US, observed_at=END - timedelta(hours=1))
+        self.assertIs(last.outcome, O.QUALIFIED)
+        ended = timed(window, now=END, observed_at=END - timedelta(hours=1))
+        self.assertEqual(facts(ended), (O.INSUFFICIENT_EVIDENCE, (), (), (R.NOT_APPLICABLE_NOW,)))
+        recurring = timed(TimeRestriction.recurring("$.schedule"))
+        self.assertEqual(facts(recurring), (O.INSUFFICIENT_EVIDENCE, (), (), (R.SCHEDULE_EVALUATION_DEFERRED,)))
+        start_only = timed(TimeRestriction.bounded(known(T0), missing(), missing()))
+        self.assertIs(start_only.outcome, O.QUALIFIED)
+        unresolved = timed(TimeRestriction.unresolved("$.until", "null_boundary"))
+        self.assertEqual(facts(unresolved), (O.INSUFFICIENT_EVIDENCE, (SR.QUALIFIER_SUBJECT_UNESTABLISHED,), (),
+                                             (R.RESTRICTION_UNRESOLVED,)))
+        empty = timed(TimeRestriction.bounded(missing(), missing(), missing()))
+        self.assertEqual(empty.reasons, (SR.QUALIFIER_SUBJECT_UNESTABLISHED,))
+        other_window = group(applies(time=TimeRestriction.bounded(known(T0), known(END + timedelta(days=1)),
+                                                                  missing())))
+        self.assertEqual(timed(window, reference=other_window).reasons, (SR.COUNTERPART_APPLICABILITY_UNRESOLVED,))
+        higher = timed(window, "3")
+        self.assertEqual(facts(higher), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), ()))
+        made = offer(group(), group(BATCH, "1"))
+        plain = qualify_savings(Q.TIME_WINDOW_SAVINGS, subject(made, BATCH), subject(made, REALTIME), now=NOW)
+        self.assertEqual(facts(plain), (O.INSUFFICIENT_EVIDENCE,
+                                        (SR.QUALIFIER_SUBJECT_UNESTABLISHED, SR.UNSUPPORTED_SCENARIO),
+                                        (C.EXECUTION_MODE_DIFFERS,), ()))
+
+    def test_discount_and_promotion_savings(self):
+        def roles(qualifier, *extra, input_amount="2", output_amount="6", **content):
+            made = offer(group(REALTIME, input_amount, output_amount, *extra), **content)
+            return qualify_savings(qualifier, subject(made), subject(made), now=NOW)
+
+        effective = (comp(IN, "1", EFFECTIVE), comp(OUT, "6", EFFECTIVE))
+        result = roles(Q.DISCOUNT_SAVINGS, *effective)
+        self.assertEqual(facts(result), (O.QUALIFIED, (), (), ()))
+        self.assertEqual(result.candidate, result.reference)
+        self.assertEqual([(item.left.role, item.right.role, item.conditions, item.direction)
+                          for item in result.component_results],
+                         [(EFFECTIVE, LIST, (C.ROLE_DIFFERS,), D.LOWER), (EFFECTIVE, LIST, (C.ROLE_DIFFERS,), D.EQUAL)])
+        one_role = roles(Q.DISCOUNT_SAVINGS, comp(IN, "1", EFFECTIVE))
+        self.assertEqual(facts(one_role), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_NOT_REPRESENTED,)))
+        no_list = roles(Q.DISCOUNT_SAVINGS, *effective, output_amount=None)
+        self.assertEqual(facts(no_list), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_NOT_REPRESENTED,)))
+        claim_only = roles(Q.DISCOUNT_SAVINGS, comp(IN, "9", CLAIM), comp(OUT, "9", CLAIM))
+        self.assertEqual(facts(claim_only), (O.INSUFFICIENT_EVIDENCE, (), (), (R.VALUE_NOT_REPRESENTED,)))
+        self.assertEqual(directions(claim_only), (None, None))
+        dearer = roles(Q.DISCOUNT_SAVINGS, comp(IN, "3", EFFECTIVE), comp(OUT, "6", EFFECTIVE))
+        self.assertEqual(facts(dearer), (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT,), (), ()))
+        same = roles(Q.DISCOUNT_SAVINGS, comp(IN, "2", EFFECTIVE), comp(OUT, "6", EFFECTIVE))
+        self.assertEqual(facts(same), (O.NOT_QUALIFIED, (SR.NO_LOWER_COMPONENT,), (), ()))
+
+        def program(kind=ProgramReferenceKind.PROMOTION, established=True):
+            return (ProgramReference("spring", kind, established, provenance()),)
+
+        self.assertEqual(facts(roles(Q.PROMOTION_SAVINGS, *effective, program_references=program())),
+                         (O.QUALIFIED, (), (), ()))
+        self.assertEqual(facts(roles(Q.DISCOUNT_SAVINGS, *effective, program_references=program())),
+                         (O.QUALIFIED, (), (), ()))
+        for references in ((), program(established=False), program(ProgramReferenceKind.CAMPAIGN),
+                           program(ProgramReferenceKind.PRICE_PROGRAM)):
+            with self.subTest(references=len(references)):
+                self.assertEqual(facts(roles(Q.PROMOTION_SAVINGS, *effective, program_references=references)),
+                                 (O.INSUFFICIENT_EVIDENCE, (SR.PROMOTION_UNESTABLISHED,), (), ()))
+        self.assertEqual(facts(roles(Q.PROMOTION_SAVINGS, comp(IN, "3", EFFECTIVE), comp(OUT, "6", EFFECTIVE))),
+                         (O.NOT_QUALIFIED, (SR.KNOWN_HIGHER_COMPONENT, SR.PROMOTION_UNESTABLISHED), (), ()))
+
+    def test_which_groups_a_qualifier_takes(self):
+        made = offer(group(), group(BATCH, "1"))
+        first, second = subject(made, BATCH), subject(made, REALTIME)
+        for qualifier in (Q.DISCOUNT_SAVINGS, Q.PROMOTION_SAVINGS):
+            with self.subTest(qualifier=qualifier.name), self.assertRaises(ValueError):
+                qualify_savings(qualifier, first, second, now=NOW)
+        for qualifier in (Q.BATCH_SAVINGS, Q.SERVICE_TIER_SAVINGS, Q.TIME_WINDOW_SAVINGS):
+            with self.subTest(qualifier=qualifier.name), self.assertRaises(ValueError):
+                qualify_savings(qualifier, first, first, now=NOW)
+        history = offer(group(), group(BATCH, "1"), earlier=(group(), group(BATCH, "0.5")))
+        with self.assertRaises(ValueError):
+            qualify_savings(Q.DISCOUNT_SAVINGS, subject(history, BATCH), subject(history, BATCH, occurrence=0), now=NOW)
+        for bad in [("BATCH_SAVINGS", first, second), (Q.BATCH_SAVINGS, made, second), (Q.BATCH_SAVINGS, first, None)]:
+            with self.assertRaises(TypeError): qualify_savings(*bad, now=NOW)
+        with self.assertRaises(ValueError): qualify_savings(Q.BATCH_SAVINGS, first, second, now=datetime(2026, 11, 1))
+        with self.assertRaises(TypeError): qualify_savings(Q.BATCH_SAVINGS, first, second, NOW)
+
+    def test_model_scope_and_history(self):
+        sibling = offer(group(BATCH, "1"), discriminator=ProductDiscriminator(
+            DiscriminatorKind.EXECUTION_MODE_PRODUCT, "batch"))
+        same_model = qualify_savings(Q.BATCH_SAVINGS, subject(sibling), subject(offer()), now=NOW)
+        self.assertEqual(facts(same_model), (O.QUALIFIED, (), (), ()))
+        elsewhere = qualify_savings(Q.BATCH_SAVINGS, subject(sibling), subject(offer(seller="t")), now=NOW)
+        self.assertEqual(facts(elsewhere), (O.INSUFFICIENT_EVIDENCE, (), (), (R.MODEL_EQUIVALENCE_UNRESOLVED,)))
+        history = offer(group(), group(BATCH, "1"), earlier=(group(), group(BATCH, "0.5")))
+        past = qualify_savings(Q.BATCH_SAVINGS, subject(history, BATCH, occurrence=0),
+                               subject(history, REALTIME, occurrence=0), now=NOW)
+        self.assertEqual(facts(past), (O.INSUFFICIENT_EVIDENCE, (), (), (R.NOT_CURRENT,)))
+        self.assertEqual((past.candidate.occurrence_index, past.reference.occurrence_index), (0, 0))
+
+    def test_qualifier_requirements_add_to_the_component_requirements(self):
+        rules = ComparisonRules((IN, OUT), ("execution_mode", "service_tier"),
+                                tuple((q, ("region",) if q is Q.BATCH_SAVINGS else ()) for q in Q),
+                                tuple((q, ()) for q in Q))
+        made = offer(group(applies(tier="flex")), group(BATCH, "1"), group())
+        flex, cheap, plain = (subject(made, item, rules=rules) for item in (applies(tier="flex"), BATCH, REALTIME))
+        self.assertIs(compared(cheap, plain).status, S.CONDITIONALLY_COMPARABLE)
+        self.assertEqual(facts(qualify_savings(Q.BATCH_SAVINGS, cheap, plain, now=NOW)),
+                         (O.INSUFFICIENT_EVIDENCE, (), (), (R.APPLICABILITY_UNRESOLVED,)))
+        self.assertIs(qualify_savings(Q.SERVICE_TIER_SAVINGS, flex, plain, now=NOW).outcome, O.NOT_QUALIFIED)
+        component_only = ComparisonRules((IN, OUT), ("region",), tuple((q, ()) for q in Q), tuple((q, ()) for q in Q))
+        for rules in ((component_only, RULES), (RULES, component_only)):
+            result = qualify_savings(Q.BATCH_SAVINGS, subject(made, BATCH, rules=rules[0]),
+                                     subject(made, REALTIME, rules=rules[1]), now=NOW)
+            self.assertEqual(facts(result), (O.INSUFFICIENT_EVIDENCE, (), (), (R.APPLICABILITY_UNRESOLVED,)))
+
+    def test_cs17_several_problems_at_once(self):
+        bare = Applicability.unrepresented()
+        made = offer(
+            PriceGroup(applies("batch", region="eu"), (comp(IN, "3"), comp(OUT, null()),
+                                                       comp(CACHED, "1", currency=known("EUR")))),
+            PriceGroup(applies(None, region="us"), (comp(IN, "2"), comp(OUT, "6"), comp(CACHED, "1"))),
+            PriceGroup(bare, (comp(REQUEST, "0.01"),)),
+            uninterpreted=(uninterpreted_field("$.fee", "1", FieldClass.CHARGE_POSSIBLE),))
+        result = qualify_savings(Q.BATCH_SAVINGS, subject(made, applies("batch", region="eu")),
+                                 subject(made, applies(None, region="us")), now=NOW)
+        self.assertEqual(facts(result), (
+            O.NON_COMPARABLE,
+            (SR.COUNTERPART_APPLICABILITY_UNRESOLVED, SR.OFFER_WIDE_CHARGE_UNRESOLVED, SR.OTHER_CHARGES_UNRESOLVED,
+             SR.UNSUPPORTED_SCENARIO),
+            (C.REGION_DIFFERS,), (R.CURRENCY_MISMATCH, R.VALUE_NULL, R.APPLICABILITY_UNRESOLVED)))
+        self.assertEqual([item.status for item in result.component_results],
+                         [S.INSUFFICIENT_EVIDENCE, S.INSUFFICIENT_EVIDENCE, S.NON_COMPARABLE])
+        self.assertEqual([item.assumptions for item in result.component_results], [("other_charges_unresolved",)] * 3)
+
+    def test_am10_production_declarations_make_every_qualification_insufficient(self):
+        bare = Applicability.unrepresented()
+        for policy in (openrouter, ci_v1):
+            rules = uniform_rules(policy.PRIMARY_SCOPE, policy.APPLICABILITY_REQUIREMENTS, policy.SUPPORTED_SCENARIOS)
+            made = offer(group(bare, "2", "6", comp(IN, "1", EFFECTIVE), comp(OUT, "7", EFFECTIVE)))
+            only = subject(made, rules=rules)
+            for qualifier in (Q.DISCOUNT_SAVINGS, Q.PROMOTION_SAVINGS):
+                with self.subTest(policy=policy.POLICY.policy_id, qualifier=qualifier.name):
+                    result = qualify_savings(qualifier, only, only, now=NOW)
+                    self.assertIs(result.outcome, O.INSUFFICIENT_EVIDENCE)
+                    self.assertEqual(result.component_reasons, (R.APPLICABILITY_UNRESOLVED,))
+                    self.assertEqual(directions(result), (None, None))
+            other = subject(offer(group(bare, "9", "9"), catalog="m", discriminator=ProductDiscriminator(
+                DiscriminatorKind.ROUTE_PRODUCT, "x")), rules=rules)
+            for qualifier in (Q.BATCH_SAVINGS, Q.SERVICE_TIER_SAVINGS, Q.TIME_WINDOW_SAVINGS):
+                with self.subTest(policy=policy.POLICY.policy_id, qualifier=qualifier.name):
+                    result = qualify_savings(qualifier, only, other, now=NOW)
+                    self.assertIs(result.outcome, O.INSUFFICIENT_EVIDENCE)
+                    self.assertIn(R.APPLICABILITY_UNRESOLVED, result.component_reasons)
+                    self.assertIn(SR.QUALIFIER_SUBJECT_UNESTABLISHED, result.reasons)
+
+    def test_every_outcome_agrees_with_an_independent_reading_of_the_procedure(self):
+        amounts = ("1", "2", "3", unknown("u"))
+        seen = set()
+        for candidate_in in amounts:
+            for candidate_out in amounts:
+                for region in (None, "eu"):
+                    for supported in (False, True):
+                        for euros in (False, True):
+                            for fee in (False, True):
+                                out = comp(OUT, candidate_out, currency=known("EUR" if euros else "USD"))
+                                candidate = group(applies("batch", region="us" if region else None), candidate_in,
+                                                  None, out)
+                                reference = group(applies(region=region), "2", "2")
+                                others = (PriceGroup(Applicability.unrepresented(), (comp(REQUEST, "1"),)),) * fee
+                                rules = rules_with(C.REGION_DIFFERS) if supported else RULES
+                                result = batch(candidate, reference, *others, rules=rules)
+                                known_pair = [type(a) is str for a in (candidate_in, candidate_out)]
+                                valid = [known_pair[0], known_pair[1] and not euros]
+                                higher = [valid[0] and candidate_in == "3", valid[1] and candidate_out == "3"]
+                                lower = [valid[0] and candidate_in == "1", valid[1] and candidate_out == "1"]
+                                if euros:
+                                    expected = O.NON_COMPARABLE
+                                elif any(higher):
+                                    expected = O.NOT_QUALIFIED
+                                elif not all(valid) or fee or (region and not supported):
+                                    expected = O.INSUFFICIENT_EVIDENCE
+                                elif not any(lower):
+                                    expected = O.NOT_QUALIFIED
+                                else:
+                                    expected = O.QUALIFIED_WITH_CONDITIONS if region else O.QUALIFIED
+                                self.assertIs(result.outcome, expected,
+                                              (candidate_in, candidate_out, region, supported, euros, fee))
+                                self.assertEqual(SR.KNOWN_HIGHER_COMPONENT in result.reasons, any(higher))
+                                seen.add((result.outcome, SR.NO_LOWER_COMPONENT in result.reasons))
+        self.assertEqual(seen, {(O.NON_COMPARABLE, False), (O.NOT_QUALIFIED, False), (O.NOT_QUALIFIED, True),
+                                (O.INSUFFICIENT_EVIDENCE, False), (O.QUALIFIED_WITH_CONDITIONS, False),
+                                (O.QUALIFIED, False)})
+
 
 
 if __name__ == "__main__":
