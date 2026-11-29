@@ -365,6 +365,11 @@ class LimitTests(unittest.TestCase):
         self.assertNotIn(W.PRICING_SCOPE_INCOMPLETE, codes(found))
         request = f"{G0}.components[{index_of_component(unknown_rate, REQUEST, LIST)}]"
         self.assertEqual(one(found, W.OVERAGE_CHARGES_UNKNOWN).depends_on, (request, "$.usage_limits[0]"))
+        two_rules = rules(overage=(OverageRule("requests", IMAGE), OverageRule("requests", REQUEST)))
+        both = [item for item in only(offer(usage_limits=(limit("1000"),)), two_rules).warnings
+                if item.code is W.OVERAGE_CHARGES_UNKNOWN]
+        self.assertEqual([(item.dimensions, item.depends_on) for item in both],
+                         [((REQUEST,), (G0, "$.usage_limits[0]")), ((IMAGE,), (G0, "$.usage_limits[0]"))])
         mixed = only(offer(usage_limits=(limit("1000"), limit(null(), "month"))), with_rule)
         self.assertIs(one(mixed, W.OVERAGE_CHARGES_UNKNOWN).cap, POSSIBLE)
         self.assertEqual(one(mixed, W.OVERAGE_CHARGES_UNKNOWN).depends_on,

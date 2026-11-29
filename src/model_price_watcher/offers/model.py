@@ -1566,9 +1566,10 @@ class FreeAssessment:
             raise ValueError("occurrence_index and group_index must be >= 0")
         _require_pointers("basis_components", self.basis_components, allow_empty=False)
         _require_pointers("unresolved", self.unresolved, allow_empty=True)
-        keys = [(_WARNING_RANK[item.code], item.depends_on) for item in self.warnings]
+        keys = [(_WARNING_RANK[item.code], item.depends_on, tuple(dimension_sort_key(d) for d in item.dimensions))
+                for item in self.warnings]
         if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
-            raise ValueError("warnings must be ordered by code, then by depends_on, without repeats")
+            raise ValueError("warnings must be ordered by code, then depends_on, then dimensions, without repeats")
         if self.assurance is not assurance_under(self.warnings):
             raise ValueError("assurance must be the weakest cap of the warnings")
         _require_nonblank("rule_id", self.rule_id)

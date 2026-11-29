@@ -224,11 +224,18 @@ class FreeAssessmentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assessment([], assurance=QUALIFIED)
 
-    def test_warnings_are_ordered_by_code_then_by_what_they_depend_on(self):
+    def test_warnings_are_ordered_by_code_then_depends_on_then_dimensions(self):
         first, second = charge(depends_on=("a",)), charge(depends_on=("b",))
         limited = warning(W.USAGE_LIMITED, QUALIFIED)
         self.assertEqual(len(assessment([first, second, limited]).warnings), 3)
         for bad in ([second, first], [limited, first], [first, first]):
+            with self.assertRaises(ValueError):
+                assessment(bad)
+        over_in = warning(W.OVERAGE_CHARGES_UNKNOWN, POSSIBLE, dimensions=(IN,))
+        over_request = warning(W.OVERAGE_CHARGES_UNKNOWN, POSSIBLE, dimensions=(REQUEST,))
+        self.assertEqual(over_in.depends_on, over_request.depends_on)
+        self.assertEqual(assessment([over_in, over_request]).warnings, (over_in, over_request))
+        for bad in ([over_request, over_in], [over_in, over_in]):
             with self.assertRaises(ValueError):
                 assessment(bad)
 

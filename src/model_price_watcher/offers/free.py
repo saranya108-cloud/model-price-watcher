@@ -246,7 +246,8 @@ def _assess_group(offer: Offer, occurrence_index: int, state: OfferState, group_
     if unresolved_time is not None:
         unresolved.add(unresolved_time)
 
-    ordered = tuple(sorted(warnings, key=lambda item: (_WARNING_RANK[item.code], item.depends_on)))
+    ordered = tuple(sorted(warnings, key=lambda item: (_WARNING_RANK[item.code], item.depends_on,
+                                                       tuple(dimension_sort_key(d) for d in item.dimensions))))
     return FreeAssessment(offer.offer_id, occurrence_index, group_index, FreeBasisKind.ZERO_PRIMARY_RATES,
                           tuple(sorted(set(basis))), rules.billing_scope, assurance_under(ordered), ordered,
                           tuple(sorted(unresolved)), RULE_FREE.rule_id, RULE_FREE.version, justification)
