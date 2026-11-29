@@ -7,7 +7,8 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "model_price_watcher"
 OFFERS = PACKAGE / "offers"
 OFFERS_MODULES = {"__init__.py", "canonical.py", "values.py", "model.py", "identity.py", "temporal.py",
-                  "registry.py", "interpret.py", "reduce.py", "changes_ci_v1.py", "compare.py", "classify.py"}
+                  "registry.py", "interpret.py", "reduce.py", "changes_ci_v1.py", "compare.py", "classify.py",
+                  "free.py"}
 POLICY_MODULES = {"__init__.py", "ci_v1.py", "ci_v2.py", "openrouter.py"}
 ALLOWED_STDLIB = {"dataclasses", "enum", "decimal", "datetime", "hashlib", "json", "typing", "__future__",
                   "types", "sqlite3"}
