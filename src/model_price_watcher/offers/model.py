@@ -1382,3 +1382,227 @@ class UnresolvedProgramFact:
     @property
     def code(self) -> str:
         return PROGRAM_APPLICABILITY_UNRESOLVED
+
+
+# --- Gate 1b U6c: FREE discovery (AM-1 to AM-6, AM-16) ---
+
+
+class FreeBasisKind(enum.Enum):
+    ZERO_PRIMARY_RATES = "zero_primary_rates"
+    DECLARED_FREE_CONDITION = "declared_free_condition"     # reserved: nothing in Gate 1b produces it
+
+
+class FreeAssurance(enum.Enum):
+    """Strongest first."""
+
+    VERIFIED = "verified"
+    QUALIFIED = "qualified"
+    POSSIBLE = "possible"
+
+
+class FreeWarningCode(enum.Enum):
+    ADDITIONAL_CHARGES_UNRESOLVED = "additional_charges_unresolved"
+    KNOWN_ADDITIONAL_CHARGE = "known_additional_charge"
+    USAGE_LIMITED = "usage_limited"
+    USAGE_LIMIT_UNKNOWN = "usage_limit_unknown"
+    OVERAGE_CHARGES_UNKNOWN = "overage_charges_unknown"
+    TEMPORARY_FREE = "temporary_free"
+    TIME_WINDOW_RESTRICTED = "time_window_restricted"
+    SCHEDULE_EVALUATION_DEFERRED = "schedule_evaluation_deferred"
+    ELIGIBILITY_RESTRICTED = "eligibility_restricted"
+    PARTIAL_ZERO_RATE_ONLY = "partial_zero_rate_only"
+    PRICING_SCOPE_INCOMPLETE = "pricing_scope_incomplete"
+
+
+class ChargeScope(enum.Enum):
+    WITHIN_FREE_SCOPE = "within_free_scope"
+    BEYOND_ALLOWANCE = "beyond_allowance"
+
+
+class FreeDealReason(enum.Enum):
+    FREE_VERIFIED = "free_verified"
+    FREE_QUALIFIED = "free_qualified"
+
+
+_ASSURANCE_RANK = {assurance: index for index, assurance in enumerate(FreeAssurance)}
+_WARNING_RANK = {code: index for index, code in enumerate(FreeWarningCode)}
+
+
+def _require_pointers(name: str, value: tuple[str, ...], *, allow_empty: bool) -> None:
+    """Values only: non-blank strings, sorted as plain strings, without repeats."""
+    if not value and not allow_empty:
+        raise ValueError(f"{name} must not be empty")
+    if any(not item.strip() for item in value):
+        raise ValueError(f"{name} must not hold a blank pointer")
+    if any(later <= earlier for earlier, later in zip(value, value[1:])):
+        raise ValueError(f"{name} must be sorted without repeats")
+
+
+@dataclass(frozen=True)
+class BillingScope:
+    """AM-3 §2: the scope a FREE claim is asserted over. ``root`` is the pricing-record root whose
+    every retained field is in scope; None puts every retained field in scope."""
+
+    label_code: str
+    root: str | None
+    complete: bool
+
+    def __post_init__(self) -> None:
+        _require_type("label_code", self.label_code, str)
+        _require_optional_type("root", self.root, str)
+        _require_type("complete", self.complete, bool)
+        _require_nonblank("label_code", self.label_code)
+        if self.root is not None:
+            _require_nonblank("root", self.root)
+
+
+# code -> (dimension count: "none", "one" or "some"; the caps it allows)
+_WARNING_SHAPES = {
+    FreeWarningCode.ADDITIONAL_CHARGES_UNRESOLVED: ("none", {FreeAssurance.POSSIBLE}),
+    FreeWarningCode.KNOWN_ADDITIONAL_CHARGE: ("one", {FreeAssurance.POSSIBLE, FreeAssurance.QUALIFIED}),
+    FreeWarningCode.USAGE_LIMITED: ("none", {FreeAssurance.QUALIFIED}),
+    FreeWarningCode.USAGE_LIMIT_UNKNOWN: ("none", {None}),
+    FreeWarningCode.OVERAGE_CHARGES_UNKNOWN: ("one", {FreeAssurance.QUALIFIED, FreeAssurance.POSSIBLE}),
+    FreeWarningCode.TEMPORARY_FREE: ("none", {FreeAssurance.QUALIFIED}),
+    FreeWarningCode.TIME_WINDOW_RESTRICTED: ("none", {FreeAssurance.QUALIFIED}),
+    FreeWarningCode.SCHEDULE_EVALUATION_DEFERRED: ("none", {FreeAssurance.QUALIFIED}),
+    FreeWarningCode.ELIGIBILITY_RESTRICTED: ("none", {FreeAssurance.QUALIFIED}),
+    FreeWarningCode.PARTIAL_ZERO_RATE_ONLY: ("some", {FreeAssurance.POSSIBLE}),
+    FreeWarningCode.PRICING_SCOPE_INCOMPLETE: ("some", {FreeAssurance.POSSIBLE}),
+}
+_CHARGE_CAPS = {ChargeScope.WITHIN_FREE_SCOPE: FreeAssurance.POSSIBLE,
+                ChargeScope.BEYOND_ALLOWANCE: FreeAssurance.QUALIFIED}
+
+
+@dataclass(frozen=True)
+class FreeWarning:
+    """AM-2: one warning on a FREE assessment. ``depends_on`` points at the parts of the state the
+    warning is about; ``cap`` is the strongest assurance it allows (None: no cap). A known charge
+    copies its amount, so that it can never be softened."""
+
+    code: FreeWarningCode
+    cap: FreeAssurance | None
+    depends_on: tuple[str, ...]
+    dimensions: tuple[Dimension, ...]
+    charge_scope: ChargeScope | None
+    amount: Decimal | None
+    scope_code: str | None
+
+    def __post_init__(self) -> None:
+        _require_type("code", self.code, FreeWarningCode)
+        _require_optional_type("cap", self.cap, FreeAssurance)
+        _require_tuple_of("depends_on", self.depends_on, str)
+        _require_tuple_of("dimensions", self.dimensions, Dimension)
+        _require_optional_type("charge_scope", self.charge_scope, ChargeScope)
+        _require_optional_type("amount", self.amount, Decimal)
+        _require_optional_type("scope_code", self.scope_code, str)
+        _require_pointers("depends_on", self.depends_on, allow_empty=False)
+        keys = [dimension_sort_key(item) for item in self.dimensions]
+        if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+            raise ValueError("dimensions must be in dimension order without repeats")
+        count, caps = _WARNING_SHAPES[self.code]
+        if {"none": len(self.dimensions) != 0, "one": len(self.dimensions) != 1,
+                "some": not self.dimensions}[count]:
+            raise ValueError(f"a {self.code.name} warning carries {count} dimension(s)")
+        if self.code is FreeWarningCode.KNOWN_ADDITIONAL_CHARGE:
+            if self.charge_scope is None or self.amount is None:
+                raise ValueError("a known charge carries its charge scope and its amount")
+            if not self.amount.is_finite() or not self.amount > 0:
+                raise ValueError("a known charge's amount is finite and above zero")
+            if self.cap is not _CHARGE_CAPS[self.charge_scope]:
+                raise ValueError(f"a {self.charge_scope.name} charge caps at {_CHARGE_CAPS[self.charge_scope].name}")
+        else:
+            if self.charge_scope is not None or self.amount is not None:
+                raise ValueError(f"a {self.code.name} warning carries no charge scope and no amount")
+            if self.cap not in caps:
+                raise ValueError(f"a {self.code.name} warning cannot cap at {self.cap}")
+        if self.code is FreeWarningCode.PARTIAL_ZERO_RATE_ONLY:
+            if self.scope_code is None:
+                raise ValueError("a PARTIAL_ZERO_RATE_ONLY warning names its scope code")
+            _require_nonblank("scope_code", self.scope_code)
+        elif self.scope_code is not None:
+            raise ValueError(f"a {self.code.name} warning carries no scope code")
+
+
+def assurance_under(warnings: tuple[FreeWarning, ...]) -> FreeAssurance:
+    """AM-3 step 4: the weakest cap over the warnings; VERIFIED when nothing caps."""
+    _require_tuple_of("warnings", warnings, FreeWarning)
+    caps = [item.cap for item in warnings if item.cap is not None]
+    return max(caps, key=_ASSURANCE_RANK.__getitem__, default=FreeAssurance.VERIFIED)
+
+
+@dataclass(frozen=True)
+class FreeAssessment:
+    """AM-1 §3: whether one price group of one occurrence is FREE, with what assurance and which
+    warnings. It is time-independent; the facts at one evaluation are a FreeDiscovery."""
+
+    offer_id: str
+    occurrence_index: int
+    group_index: int
+    basis_kind: FreeBasisKind
+    basis_components: tuple[str, ...]
+    asserted_scope: BillingScope
+    assurance: FreeAssurance
+    warnings: tuple[FreeWarning, ...]
+    unresolved: tuple[str, ...]
+    rule_id: str
+    rule_version: int
+    justification: tuple[EvidenceRef, ...]
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_int("group_index", self.group_index)
+        _require_type("basis_kind", self.basis_kind, FreeBasisKind)
+        _require_tuple_of("basis_components", self.basis_components, str)
+        _require_type("asserted_scope", self.asserted_scope, BillingScope)
+        _require_type("assurance", self.assurance, FreeAssurance)
+        _require_tuple_of("warnings", self.warnings, FreeWarning)
+        _require_tuple_of("unresolved", self.unresolved, str)
+        _require_type("rule_id", self.rule_id, str)
+        _require_int("rule_version", self.rule_version)
+        _require_tuple_of("justification", self.justification, EvidenceRef)
+        if self.occurrence_index < 0 or self.group_index < 0:
+            raise ValueError("occurrence_index and group_index must be >= 0")
+        _require_pointers("basis_components", self.basis_components, allow_empty=False)
+        _require_pointers("unresolved", self.unresolved, allow_empty=True)
+        keys = [(_WARNING_RANK[item.code], item.depends_on) for item in self.warnings]
+        if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+            raise ValueError("warnings must be ordered by code, then by depends_on, without repeats")
+        if self.assurance is not assurance_under(self.warnings):
+            raise ValueError("assurance must be the weakest cap of the warnings")
+        _require_nonblank("rule_id", self.rule_id)
+        if self.rule_version < 1:
+            raise ValueError("rule_version must be >= 1")
+        if not self.justification:
+            raise ValueError("an assessment needs at least one evidence ref")
+
+
+@dataclass(frozen=True)
+class FreeDiscovery:
+    """AM-5 §8: the facts about a FREE assessment at one evaluation. Currently discoverable exactly
+    when the evidence is fresh and the free group itself applies."""
+
+    offer_id: str
+    occurrence_index: int
+    group_index: int
+    applicability_at_now: ApplicabilityState | None
+    freshness: FreshnessAssessment | None
+    current_discoverable: bool
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_int("group_index", self.group_index)
+        _require_optional_type("applicability_at_now", self.applicability_at_now, ApplicabilityState)
+        _require_optional_type("freshness", self.freshness, FreshnessAssessment)
+        _require_type("current_discoverable", self.current_discoverable, bool)
+        if self.occurrence_index < 0 or self.group_index < 0:
+            raise ValueError("occurrence_index and group_index must be >= 0")
+        if (self.applicability_at_now is None) != (self.freshness is None):
+            raise ValueError("applicability_at_now and freshness are given together or not at all")
+        expected = (self.freshness is not None and self.freshness.state is FreshnessState.FRESH
+                    and self.applicability_at_now in (ApplicabilityState.APPLICABLE,
+                                                      ApplicabilityState.NO_DECLARED_RESTRICTION))
+        if self.current_discoverable is not expected:
+            raise ValueError("current_discoverable must be: fresh, and the group applies")
