@@ -25,17 +25,19 @@ from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
 from model_price_watcher.storage import ObservationRecord, SnapshotRecord, get_successful_history
 
-from . import changes_ci_v1
+from . import changes_ci_v1, classify
 from .canonical import Tagged, canonical_number, canonical_timestamp, digest, encode_tagged, tag
-from .free import FreeRules
+from .changes import deal_candidate, project_observed
+from .free import RULE_FREE, FreeRules, assess_free, free_classification, free_discovery
 from .identity import content_tree, identity_tree
 from .model import (
-    IDENTITY_SCHEME, BillingScope, CurrentStatus, Dimension, FreshnessAssessment, FreshnessBasisKind,
-    FreshnessCategory, ObservedPriceChange, Offer, OfferEvaluation, Presence, SnapshotInterpretation,
-    StateOccurrence,
+    IDENTITY_SCHEME, BillingScope, Classification, ClassificationKind, CurrentStatus, DealCandidate, Dimension,
+    FreeAssessment, FreeDiscovery, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, ObservedPriceChange,
+    Offer, OfferEvaluation, Presence, SavingsQualification, SavingsQualifier, SnapshotInterpretation,
+    StateOccurrence, UnresolvedProgramFact, ZeroRateFact,
 )
 from .policies import ci_v1, ci_v2, openrouter
-from .registry import POLICY_MANIFEST, Manifest, declaration_for, manifest_digest
+from .registry import POLICY_MANIFEST, Manifest, RegistryError, declaration_for, manifest_digest
 from .temporal import assess_freshness, evaluate_restriction, require_now, summarize_status
 from .values import EvidenceRef, PolicyRef, known
 
@@ -325,16 +327,29 @@ def _check_semantic_arguments(manifest_fingerprint: object, input_fingerprint: o
         raise ValueError("reductions must be in strictly increasing provider order")
 
 
+def _offers_by_id(reductions: tuple) -> dict:
+    return {offer.offer_id: offer for reduction in reductions for offer in reduction.offers}
+
+
+def _change_key(change: ObservedPriceChange) -> tuple:
+    """The report order of changes (V11): by offer and later occurrence, then the changes that name a group
+    of the earlier occurrence, in its order, then those that do not, in the later occurrence's group order."""
+    if change.from_group is not None:
+        return (change.offer_id, change.to_occurrence, 0, change.from_group)
+    return (change.offer_id, change.to_occurrence, 1, change.to_group)
+
+
 def _check_changes(changes: object, reductions: tuple) -> None:
-    """C36: ``changes`` is a tuple of ObservedPriceChange in strictly increasing ``(offer_id, to_occurrence)``
-    order, each joining two adjacent occurrences of one offer of ``reductions`` in one presence episode."""
+    """C36: ``changes`` is a tuple of ObservedPriceChange in strictly increasing ``_change_key`` order, each
+    joining two adjacent occurrences of one offer of ``reductions`` in one presence episode and naming only
+    price groups those occurrences have."""
     _require_type("changes", changes, tuple)
     for change in changes:
         _require_type("change", change, ObservedPriceChange)
-    keys = [(change.offer_id, change.to_occurrence) for change in changes]
+    keys = [_change_key(change) for change in changes]
     if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
-        raise ValueError("changes must be in strictly increasing (offer_id, to_occurrence) order")
-    offers = {offer.offer_id: offer for reduction in reductions for offer in reduction.offers}
+        raise ValueError("changes must be in strictly increasing (offer_id, to_occurrence, group) order")
+    offers = _offers_by_id(reductions)
     for change in changes:
         offer = offers.get(change.offer_id)
         if offer is None:
@@ -347,29 +362,124 @@ def _check_changes(changes: object, reductions: tuple) -> None:
             raise ValueError(f"a change of offer {change.offer_id} does not match its occurrences")
         if before.presence_episode != after.presence_episode:
             raise ValueError(f"a change of offer {change.offer_id} joins two presence episodes")
+        if change.from_group is not None and change.from_group >= len(before.state.price_groups):
+            raise ValueError(f"a change of offer {change.offer_id} names a group its earlier occurrence lacks")
+        if change.to_group is not None and change.to_group >= len(after.state.price_groups):
+            raise ValueError(f"a change of offer {change.offer_id} names a group its later occurrence lacks")
 
 
-def semantic_tree(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple,
-                  changes: tuple = ()) -> Tagged:
+# Derived facts (V24, V25): the checks the trees, the digests and the report share.
+
+_KIND_ORDER = {kind: index for index, kind in enumerate(ClassificationKind)}
+_QUALIFIER_ORDER = {qualifier: index for index, qualifier in enumerate(SavingsQualifier)}
+
+
+def _require_records(name: str, items: object, kind: type) -> None:
+    _require_type(name, items, tuple)
+    for item in items:
+        _require_type(f"an item of {name}", item, kind)
+
+
+def _require_increasing(name: str, keys: list) -> None:
+    if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+        raise ValueError(f"{name} must be in strictly increasing report order")
+
+
+def _require_place(offers: dict, offer_id: str, occurrence_index: int, group_index: int | None) -> None:
+    """The offer is in the reductions, it has the occurrence and, unless ``group_index`` is None, the
+    occurrence has the price group."""
+    offer = offers.get(offer_id)
+    if offer is None:
+        raise ValueError(f"offer {offer_id} is not in the reductions")
+    if occurrence_index >= len(offer.occurrences):
+        raise ValueError(f"offer {offer_id} has no occurrence {occurrence_index}")
+    if group_index is not None and group_index >= len(offer.occurrences[occurrence_index].state.price_groups):
+        raise ValueError(f"occurrence {occurrence_index} of offer {offer_id} has no price group {group_index}")
+
+
+def _classification_key(item: Classification) -> tuple:
+    group = -1 if item.group_index is None else item.group_index
+    return (item.offer_id, item.occurrence_index, _KIND_ORDER[item.kind], group)
+
+
+def _qualification_key(item: SavingsQualification) -> tuple:
+    candidate, reference = item.candidate, item.reference
+    return (candidate.offer_id, candidate.occurrence_index, _QUALIFIER_ORDER[item.qualifier], candidate.group_index,
+            reference.offer_id, reference.occurrence_index, reference.group_index)
+
+
+def _check_facts(reductions: tuple, classifications: object, zero_rate_facts: object, unresolved_programs: object,
+                 free_assessments: object) -> None:
+    """V24: the four time-independent collections, in report order, about offers, occurrences and price
+    groups the reductions have, with one FREE assessment beside each FREE classification."""
+    _require_records("classifications", classifications, Classification)
+    _require_records("zero_rate_facts", zero_rate_facts, ZeroRateFact)
+    _require_records("unresolved_programs", unresolved_programs, UnresolvedProgramFact)
+    _require_records("free_assessments", free_assessments, FreeAssessment)
+    _require_increasing("classifications", [_classification_key(item) for item in classifications])
+    _require_increasing("zero_rate_facts", [(item.offer_id, item.occurrence_index, item.group_index)
+                                            for item in zero_rate_facts])
+    keys = [(item.offer_id, item.occurrence_index) for item in unresolved_programs]
+    if any(later < earlier for earlier, later in zip(keys, keys[1:])):
+        raise ValueError("unresolved_programs must be in offer and occurrence order")
+    if len(set(unresolved_programs)) != len(unresolved_programs):
+        raise ValueError("an unresolved program is reported twice")
+    offers = _offers_by_id(reductions)
+    for item in classifications + zero_rate_facts:
+        _require_place(offers, item.offer_id, item.occurrence_index, item.group_index)
+    for item in unresolved_programs:
+        _require_place(offers, item.offer_id, item.occurrence_index, None)
+    free = [(item.offer_id, item.occurrence_index, item.group_index) for item in classifications
+            if item.kind is ClassificationKind.FREE]
+    if free != [(item.offer_id, item.occurrence_index, item.group_index) for item in free_assessments]:
+        raise ValueError("the FREE assessments must be those of the FREE classifications, in the same order")
+
+
+def _check_facts_at_now(evaluations: tuple, qualifications: object, free_discoveries: object,
+                        deal_candidates: object) -> None:
+    """V25: the three collections at ``now``, in report order, about offers that have an evaluation."""
+    _require_records("qualifications", qualifications, SavingsQualification)
+    _require_records("free_discoveries", free_discoveries, FreeDiscovery)
+    _require_records("deal_candidates", deal_candidates, DealCandidate)
+    _require_increasing("qualifications", [_qualification_key(item) for item in qualifications])
+    _require_increasing("free_discoveries", [(item.offer_id, item.occurrence_index, item.group_index)
+                                             for item in free_discoveries])
+    _require_increasing("deal_candidates", [item.offer_id for item in deal_candidates])
+    evaluated = {evaluation.offer_id for evaluation in evaluations}
+    named = ([item.candidate.offer_id for item in qualifications] + [item.offer_id for item in free_discoveries]
+             + [item.offer_id for item in deal_candidates])
+    if any(name not in evaluated for name in named):
+        raise ValueError("a fact at now names an offer that has no evaluation")
+
+
+def semantic_tree(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple, changes: tuple = (), *,
+                  classifications: tuple = (), zero_rate_facts: tuple = (), unresolved_programs: tuple = (),
+                  free_assessments: tuple = ()) -> Tagged:
     """The definition of the semantic fingerprint as one tagged tree. For tests and small inputs."""
     _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
     _check_changes(changes, reductions)
-    return ("a", (("s", IDENTITY_SCHEME), ("s", manifest_fingerprint), ("s", input_fingerprint), ("a", tuple(
+    facts = (classifications, zero_rate_facts, unresolved_programs, free_assessments)
+    _check_facts(reductions, *facts)
+    head = (("s", IDENTITY_SCHEME), ("s", manifest_fingerprint), ("s", input_fingerprint), ("a", tuple(
         ("a", (("s", reduction.provider),
                ("a", tuple(_interpretation_tree(item) for item in reduction.snapshots)),
                ("a", tuple(_offer_tree(offer) for offer in reduction.offers))))
-        for reduction in reductions)), ("a", tuple(tag(change) for change in changes))))
+        for reduction in reductions)))
+    return ("a", head + tuple(("a", tuple(tag(item) for item in items)) for items in (changes,) + facts))
 
 
-def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple,
-                    changes: tuple = ()) -> str:
-    """``digest("mpw-semantic-v1", semantic_tree(...))``, hashed one snapshot or one offer at a time.
+def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reductions: tuple, changes: tuple = (), *,
+                    classifications: tuple = (), zero_rate_facts: tuple = (), unresolved_programs: tuple = (),
+                    free_assessments: tuple = ()) -> str:
+    """``digest("mpw-semantic-v1", semantic_tree(...))``, hashed one snapshot, offer or record at a time.
 
     The framing text below is exactly what ``encode_tagged`` writes for the arrays
     of ``semantic_tree``: ``["a",[`` items joined by commas ``]]``.
     """
     _check_semantic_arguments(manifest_fingerprint, input_fingerprint, reductions)
     _check_changes(changes, reductions)
+    facts = (classifications, zero_rate_facts, unresolved_programs, free_assessments)
+    _check_facts(reductions, *facts)
 
     def encoded(tree: Tagged) -> bytes:
         return encode_tagged(tree).encode("utf-8")
@@ -391,11 +501,12 @@ def semantic_digest(manifest_fingerprint: str, input_fingerprint: str, reduction
                 hasher.update(b",")
             hasher.update(encoded(_offer_tree(offer)))
         hasher.update(b"]]]]")
-    hasher.update(b']],["a",[')
-    for index, change in enumerate(changes):
-        if index:
-            hasher.update(b",")
-        hasher.update(encoded(tag(change)))
+    for items in (changes,) + facts:
+        hasher.update(b']],["a",[')
+        for index, item in enumerate(items):
+            if index:
+                hasher.update(b",")
+            hasher.update(encoded(tag(item)))
     hasher.update(b"]]]]")
     return hasher.hexdigest()
 
@@ -413,9 +524,10 @@ def _status_tree(status: CurrentStatus) -> Tagged:
                   ("a", tuple(_member(reason) for reason in status.all_reasons))))
 
 
-def evaluation_tree(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple) -> Tagged:
-    """The definition of the evaluation fingerprint: the semantic digest, ``now`` and each
-    offer's facts at ``now`` (T9)."""
+def evaluation_tree(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple, *,
+                    qualifications: tuple = (), free_discoveries: tuple = (), deal_candidates: tuple = ()) -> Tagged:
+    """The definition of the evaluation fingerprint: the semantic digest, ``now``, each offer's facts at
+    ``now`` (T9), then the savings qualifications, FREE discoveries and deal candidates."""
     _require_type("semantic_fingerprint", semantic_fingerprint, str)
     _require_type("evaluations", evaluations, tuple)
     for evaluation in evaluations:
@@ -423,15 +535,21 @@ def evaluation_tree(semantic_fingerprint: str, evaluated_at: datetime, evaluatio
     ids = [evaluation.offer_id for evaluation in evaluations]
     if any(later <= earlier for earlier, later in zip(ids, ids[1:])):
         raise ValueError("evaluations must be in strictly increasing offer_id order")
-    return ("a", (("s", semantic_fingerprint), _time(evaluated_at), ("a", tuple(
+    facts = (qualifications, free_discoveries, deal_candidates)
+    _check_facts_at_now(evaluations, *facts)
+    head = (("s", semantic_fingerprint), _time(evaluated_at), ("a", tuple(
         ("a", (("s", evaluation.offer_id), _freshness_tree(evaluation.freshness),
                ("a", tuple(_member(state) for state in evaluation.group_states)), _status_tree(evaluation.status)))
-        for evaluation in evaluations))))
+        for evaluation in evaluations)))
+    return ("a", head + tuple(("a", tuple(tag(item) for item in items)) for items in facts))
 
 
-def evaluation_digest(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple) -> str:
+def evaluation_digest(semantic_fingerprint: str, evaluated_at: datetime, evaluations: tuple, *,
+                      qualifications: tuple = (), free_discoveries: tuple = (), deal_candidates: tuple = ()) -> str:
     """``digest("mpw-evaluation-v1", evaluation_tree(...))``. Small, so not streamed."""
-    return digest(_EVALUATION_PREFIX, evaluation_tree(semantic_fingerprint, evaluated_at, evaluations))
+    return digest(_EVALUATION_PREFIX, evaluation_tree(
+        semantic_fingerprint, evaluated_at, evaluations, qualifications=qualifications,
+        free_discoveries=free_discoveries, deal_candidates=deal_candidates))
 
 
 # ---------------------------------------------------------------------------
@@ -439,8 +557,13 @@ def evaluation_digest(semantic_fingerprint: str, evaluated_at: datetime, evaluat
 
 @dataclass(frozen=True)
 class InterpretationReport:
-    """What U3 produces from one set of inputs at one ``now`` (T11). Classifications, qualifications,
-    changes and deal candidates join in U6."""
+    """What interpretation produces from one set of inputs at one ``now`` (§C.15; T11).
+
+    The semantic digest covers the reductions and the facts about the history, which do not depend on
+    ``now``: ``changes``, ``classifications``, ``zero_rate_facts``, ``unresolved_programs`` and
+    ``free_assessments``. The evaluation digest covers the semantic digest, ``evaluated_at``,
+    ``evaluations`` and the facts at ``now``: ``qualifications``, ``free_discoveries`` and
+    ``deal_candidates``. §C.15's ``diagnostics`` is not a field (Human Chair, December 1)."""
 
     identity_scheme: str
     manifest: Manifest
@@ -452,6 +575,13 @@ class InterpretationReport:
     reductions: tuple
     evaluations: tuple[OfferEvaluation, ...]
     changes: tuple[ObservedPriceChange, ...]
+    classifications: tuple[Classification, ...]
+    zero_rate_facts: tuple[ZeroRateFact, ...]
+    unresolved_programs: tuple[UnresolvedProgramFact, ...]
+    free_assessments: tuple[FreeAssessment, ...]
+    qualifications: tuple[SavingsQualification, ...]
+    free_discoveries: tuple[FreeDiscovery, ...]
+    deal_candidates: tuple[DealCandidate, ...]
 
     def __post_init__(self) -> None:
         from .reduce import Reduction                                        # T15
@@ -478,6 +608,22 @@ class InterpretationReport:
         if ids != [offer.offer_id for offer in self.offers]:
             raise ValueError("there is exactly one evaluation for each offer")
         _check_changes(self.changes, self.reductions)
+        _check_facts(self.reductions, self.classifications, self.zero_rate_facts, self.unresolved_programs,
+                     self.free_assessments)
+        _check_facts_at_now(self.evaluations, self.qualifications, self.free_discoveries, self.deal_candidates)
+        offers = _offers_by_id(self.reductions)
+        for item in self.qualifications:
+            if item.evaluated_at != self.evaluated_at:
+                raise ValueError("a savings qualification must be evaluated at the report's time")
+            for ref in (item.candidate, item.reference):
+                _require_place(offers, ref.offer_id, ref.occurrence_index, ref.group_index)
+        assessed = {(item.offer_id, item.occurrence_index, item.group_index) for item in self.free_assessments}
+        for item in self.free_discoveries:
+            if (item.offer_id, item.occurrence_index, item.group_index) not in assessed:
+                raise ValueError("a FREE discovery needs the FREE assessment of its offer, occurrence and group")
+        for item in self.deal_candidates:
+            if item.occurrence_index != len(offers[item.offer_id].occurrences) - 1:
+                raise ValueError("a deal candidate is about its offer's latest occurrence")
 
     @property
     def offers(self) -> tuple[Offer, ...]:
@@ -493,8 +639,9 @@ def production_policies() -> dict:
 
 
 def production_projections() -> dict:
-    """The change projections that have code, by the policy they serve, as a new dict on every call."""
-    return {ci_v1.POLICY: changes_ci_v1.project}
+    """The change projections that have code, by the policy they serve, as a new dict on every call.
+    Cheaper Inference v1 changes come only from the legacy projection (AM-12 §1)."""
+    return {ci_v1.POLICY: changes_ci_v1.project, openrouter.POLICY: project_observed}
 
 
 @dataclass(frozen=True)
@@ -540,15 +687,114 @@ def _check_projections(manifest: Manifest, projections: object) -> dict:
     return projections
 
 
+def _check_rule_code(manifest: Manifest) -> None:
+    """V9: every classification rule of the manifest has code, at its version."""
+    for rule in manifest.classification_rules:
+        if rule != RULE_FREE and rule not in classify.RULES:
+            raise RegistryError(f"classification rule {rule.rule_id!r} version {rule.version} has no code")
+
+
+def _check_rules(manifest: Manifest, rules: object) -> dict:
+    """V9: a dict from PolicyRefs the manifest declares to PolicyRules; ``None`` means none. Every entry
+    is checked, used or not, and the dict is not changed."""
+    if rules is None:
+        return {}
+    _require_type("rules", rules, dict)
+    for ref, held in rules.items():
+        _require_type("rules policy", ref, PolicyRef)
+        declaration_for(manifest, ref)
+        _require_type(f"the rules for {ref!r}", held, PolicyRules)
+    return rules
+
+
+def _occurrence_facts(manifest: Manifest, rules: dict, offers: list) -> tuple:
+    """V13–V16: the facts about every occurrence of every offer, which do not depend on ``now``. ``offers``
+    holds (offer, reduction) pairs in offer order; an occurrence takes the rules of the policy of its last
+    snapshot. Also returns, by offer id, the rules, classifications and FREE assessments of the latest
+    occurrence."""
+    enabled = tuple(rule for rule in manifest.classification_rules if rule != RULE_FREE)
+    free_enabled = RULE_FREE in manifest.classification_rules
+    classifications, zero, programs, assessments, latest = [], [], [], [], {}
+    for offer, reduction in offers:
+        policies = {item.snapshot_id: item.policy for item in reduction.snapshots}
+        for index, occurrence in enumerate(offer.occurrences):
+            held = rules.get(policies[occurrence.last_snapshot_id])
+            free = assess_free(offer, index, held.free) if free_enabled and held is not None else ()
+            found = list(classify.classify_occurrence(offer, index, enabled))
+            found.extend(free_classification(item) for item in free)
+            found.sort(key=_classification_key)
+            classifications.extend(found)
+            assessments.extend(free)
+            if held is not None:
+                zero.extend(classify.zero_rate_facts(offer, index, held.comparison.required_dimensions))
+            programs.extend(classify.unresolved_program_facts(offer, index))
+            latest[offer.offer_id] = (held, tuple(found), free)
+    return tuple(classifications), tuple(zero), tuple(programs), tuple(assessments), latest
+
+
+_GROUP_CHECKS = ((ClassificationKind.BATCH, SavingsQualifier.BATCH_SAVINGS),
+                 (ClassificationKind.SERVICE_TIER, SavingsQualifier.SERVICE_TIER_SAVINGS),
+                 (ClassificationKind.TIME_WINDOW, SavingsQualifier.TIME_WINDOW_SAVINGS))
+
+
+def _savings_checks(classifications: tuple, group_count: int) -> list:
+    """V18: the (qualifier, candidate group, reference group) checks an occurrence's classifications call
+    for, in qualifier order, then by candidate, then by reference."""
+    def groups(kind: ClassificationKind) -> list:
+        return sorted({item.group_index for item in classifications if item.kind is kind})
+
+    checks = []
+    promoted = any(item.kind is ClassificationKind.PROMOTION for item in classifications)
+    for group in groups(ClassificationKind.DISCOUNT):
+        checks.append((SavingsQualifier.DISCOUNT_SAVINGS, group, group))
+        if promoted:
+            checks.append((SavingsQualifier.PROMOTION_SAVINGS, group, group))
+    for kind, qualifier in _GROUP_CHECKS:
+        marked = groups(kind)
+        checks.extend((qualifier, group, other) for group in marked for other in range(group_count)
+                      if other not in marked)
+    return sorted(checks, key=lambda check: (_QUALIFIER_ORDER[check[0]], check[1], check[2]))
+
+
+def _facts_at_now(offers: list, evaluations: tuple, latest: dict, changes: tuple, now: datetime) -> tuple:
+    """V18–V21: each offer's savings qualifications, FREE discoveries and deal candidate, about its latest
+    occurrence, with the evaluation the report holds for it."""
+    from .compare import GroupSubject, qualify_savings                       # T15
+
+    by_offer: dict[str, list] = {}
+    for change in changes:
+        by_offer.setdefault(change.offer_id, []).append(change)
+    qualifications, discoveries, deals = [], [], []
+    for (offer, _), evaluation in zip(offers, evaluations):
+        held, classifications, assessments = latest[offer.offer_id]
+        index = len(offer.occurrences) - 1
+        mine = []
+        if offer.presence is Presence.PRESENT and held is not None:
+            count = len(offer.occurrences[index].state.price_groups)
+            for qualifier, candidate, reference in _savings_checks(classifications, count):
+                mine.append(qualify_savings(qualifier, GroupSubject(offer, index, candidate, held.comparison),
+                                            GroupSubject(offer, index, reference, held.comparison), now=now))
+        qualifications.extend(mine)
+        discoveries.extend(free_discovery(offer, item, evaluation) for item in assessments)
+        deal = deal_candidate(offer, evaluation, assessments=assessments, qualifications=tuple(mine),
+                              changes=tuple(by_offer.get(offer.offer_id, ())))
+        if deal is not None:
+            deals.append(deal)
+    return tuple(qualifications), tuple(discoveries), tuple(deals)
+
+
 def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict, *,
-                   now: datetime, projections: dict | None = None) -> InterpretationReport:
-    """The pure core: interpret every provider's history under ``manifest`` and ``policies`` and
-    evaluate every offer at ``now`` (T10, T12). Reads no storage and no clock."""
+                   now: datetime, projections: dict | None = None, rules: dict | None = None) -> InterpretationReport:
+    """The pure core: interpret every provider's history under ``manifest``, ``policies`` and ``rules``,
+    derive the facts about every occurrence, and evaluate every offer at ``now`` (T10, T12). Reads no
+    storage and no clock."""
     from .reduce import PolicyContractError, reduce_history                  # T15
 
     _require_type("manifest", manifest, Manifest)
     require_now(now)
     projections = _check_projections(manifest, projections)
+    _check_rule_code(manifest)
+    rules = _check_rules(manifest, rules)
     input_fingerprint = input_digest(frames_by_provider)            # validates every frame and all evidence
     completions = [frame.snapshot.completed_at for frames in frames_by_provider.values() for frame in frames]
     if completions:
@@ -573,22 +819,29 @@ def interpret_with(manifest: Manifest, policies: dict, frames_by_provider: dict,
             if type(made) is not tuple or any(type(item) is not ObservedPriceChange for item in made):
                 raise PolicyContractError(f"the projection for {ref!r} must return a tuple of ObservedPriceChange")
             changes.extend(made)
-    changes = tuple(sorted(changes, key=lambda change: (change.offer_id, change.to_occurrence)))
-    offers = sorted((offer for reduction in reductions for offer in reduction.offers),
-                    key=lambda offer: offer.offer_id)
-    evaluations = tuple(evaluate_offer(offer, now) for offer in offers)
+    changes = tuple(sorted(changes, key=_change_key))
+    offers = sorted(((offer, reduction) for reduction in reductions for offer in reduction.offers),
+                    key=lambda pair: pair[0].offer_id)
+    classifications, zero, programs, assessments, latest = _occurrence_facts(manifest, rules, offers)
+    evaluations = tuple(evaluate_offer(offer, now) for offer, _ in offers)
+    qualifications, discoveries, deals = _facts_at_now(offers, evaluations, latest, changes, now)
     manifest_fingerprint = manifest_digest(manifest)
-    semantic_fingerprint = semantic_digest(manifest_fingerprint, input_fingerprint, reductions, changes)
-    evaluation_fingerprint = evaluation_digest(semantic_fingerprint, now, evaluations)
+    semantic_fingerprint = semantic_digest(manifest_fingerprint, input_fingerprint, reductions, changes,
+                                           classifications=classifications, zero_rate_facts=zero,
+                                           unresolved_programs=programs, free_assessments=assessments)
+    evaluation_fingerprint = evaluation_digest(semantic_fingerprint, now, evaluations, qualifications=qualifications,
+                                               free_discoveries=discoveries, deal_candidates=deals)
     return InterpretationReport(IDENTITY_SCHEME, manifest, manifest_fingerprint, input_fingerprint,
-                                semantic_fingerprint, evaluation_fingerprint, now, reductions, evaluations, changes)
+                                semantic_fingerprint, evaluation_fingerprint, now, reductions, evaluations, changes,
+                                classifications, zero, programs, assessments, qualifications, discoveries, deals)
 
 
 def interpret_frames(frames_by_provider: dict, *, now: datetime) -> InterpretationReport:
-    """The production entry point over frames already read: the pinned manifest and the policies that
-    have code (§D.2, §D.6). Superseded policy versions are not selectable."""
+    """The production entry point over frames already read: the pinned manifest, the policies that have
+    code, their change projections and their rules (§D.2, §D.6). Superseded policy versions are not
+    selectable."""
     return interpret_with(POLICY_MANIFEST, production_policies(), frames_by_provider, now=now,
-                          projections=production_projections())
+                          projections=production_projections(), rules=production_rules())
 
 
 # ---------------------------------------------------------------------------

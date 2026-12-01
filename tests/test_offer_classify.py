@@ -117,7 +117,7 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(RULES, (RULE_NORMAL_LIST, RULE_DISCOUNT, RULE_PROMOTION, RULE_TIME_LIMITED, RULE_BATCH,
                                  RULE_SERVICE_TIER, RULE_TIME_WINDOW))
         self.assertNotIn("free", " ".join(rule.rule_id for rule in RULES))
-        self.assertEqual(POLICY_MANIFEST.classification_rules, ())
+        self.assertEqual(POLICY_MANIFEST.classification_rules[:7], RULES)           # U6e: in the production manifest
 
     def test_a_known_list_price_is_normal_list(self):
         made = offer()

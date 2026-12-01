@@ -579,7 +579,7 @@ class ClassificationAndDealTests(unittest.TestCase):
         self.assertEqual(RULE_FREE, ClassificationRule("cls.free.discovery", 1))
         self.assertNotIn(RULE_FREE, RULES)
         self.assertNotIn(ClassificationKind.FREE, [item.kind for item in classify_occurrence(made, 0, RULES)])
-        self.assertEqual(POLICY_MANIFEST.classification_rules, ())
+        self.assertEqual(POLICY_MANIFEST.classification_rules[7:], (RULE_FREE,))    # U6e; AM-1 §5
         with self.assertRaises(TypeError):
             free_classification(None)
 

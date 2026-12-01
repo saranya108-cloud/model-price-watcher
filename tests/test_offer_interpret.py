@@ -281,11 +281,13 @@ TINY_TEXT = (
     '["a",[["a",[["s","fictional"],["a",[["a",[["d","1e0"],["a",[["s","mpw-offers-fictional"],["d","1e0"]]],'
     '["e","PARTIALLY_INTERPRETED"],["n"],["a",[["a",[["a",[["e","FEED_OBSERVATION"],["d","1e0"],["s","a"],'
     '["s","fictional"],["s","https://fictional.example/models"],["s","fictional-v1"],["s","$"],'
-    '["t","2026-11-02T12:00:00.000000Z"]]],["s","fictional_column_mismatch"]]]]]]]]],["a",[]]]]]],["a",[]]]]')
-TINY_DIGEST = "22764d1a203221b3ec046d6c2c8ab5513628a28b1ac2809b600e18524efae6f2"
-RICH_DIGEST = "8c61d644b27c6896c6f3b5d9817f898cf08b4d60d0af8634eee39700372d4f8d"
-RICH_EVALUATION_DIGEST = "6a80a9d212a094ab9564f95d61696dae21468c26f2c50f39ae4518f282309eae"
-EMPTY_EVALUATION_TEXT = '["a",[["s","' + "s" * 64 + '"],["t","2026-11-01T12:00:00.000000Z"],["a",[]]]]'
+    '["t","2026-11-02T12:00:00.000000Z"]]],["s","fictional_column_mismatch"]]]]]]]]],["a",[]]]]]]'
+    + ',["a",[]]' * 5 + ']]')                                # U6e: the changes and four arrays of derived facts
+TINY_DIGEST = "1e4961f10a7a3b0b35cba3aaf5e5d06e65e8ccc715153c5bbb69fd47e82c65e4"
+RICH_DIGEST = "109b6b7233349b5e9596ee346f78df77044565ebba2537e4f3f8e00b9d5d5fb6"
+RICH_EVALUATION_DIGEST = "3339b2dce4142ff485105cb1b4e6ba5772a34180a716625a3db59ae6db8f3387"
+EMPTY_EVALUATION_TEXT = ('["a",[["s","' + "s" * 64 + '"],["t","2026-11-01T12:00:00.000000Z"],["a",[]]'
+                         + ',["a",[]]' * 3 + ']]')             # U6e: three arrays of facts at now
 
 
 class SemanticDigestTests(unittest.TestCase):
@@ -299,9 +301,10 @@ class SemanticDigestTests(unittest.TestCase):
 
     def test_no_providers_and_empty_history(self):
         head = '["a",[["s","mpw-offer-identity-v1"],["s","' + M_FP + '"],["s","' + I_FP + '"],'
-        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, ())), head + '["a",[]],["a",[]]]]')
+        tail = ',["a",[]]' * 5 + ']]'                                            # U6e
+        self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, ())), head + '["a",[]]' + tail)
         self.assertEqual(encode_tagged(semantic_tree(M_FP, I_FP, (reduce(),))),
-                         head + '["a",[["a",[["s","fictional"],["a",[]],["a",[]]]]]],["a",[]]]]')
+                         head + '["a",[["a",[["s","fictional"],["a",[]],["a",[]]]]]]' + tail)
         self.assertNotEqual(semantic_digest(M_FP, I_FP, ()), semantic_digest(M_FP, I_FP, (reduce(),)))
 
     def test_streamed_digest_equals_the_tree_definition(self):

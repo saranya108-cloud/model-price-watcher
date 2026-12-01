@@ -19,8 +19,8 @@ from model_price_watcher.offers import changes_ci_v1, interpret
 from model_price_watcher.offers.canonical import digest, encode_tagged, tag
 from model_price_watcher.offers.identity import content_tree, offer_id
 from model_price_watcher.offers.interpret import (
-    interpret_frames, interpret_with, production_policies, production_projections, read_offers, semantic_digest,
-    semantic_tree,
+    interpret_frames, interpret_with, production_policies, production_projections, production_rules, read_offers,
+    semantic_digest, semantic_tree,
 )
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, Applicability, ApplicabilityState, BillingUnit, ChangeAggregate, ChangeDirection, CloseReason,
@@ -818,7 +818,7 @@ def report(*frames, now=None):
 
 
 M_FP, I_FP = "m" * 64, "i" * 64
-CI_SEMANTIC_DIGEST = "72906b680a9fb21740baf88b19b332a4ff2b5a5ba2503238c8e3042dfb1748b2"
+CI_SEMANTIC_DIGEST = "0f520962431a8d248749b0344e861206f405b0517c9806ff5f08f57c4ae622f8"
 
 
 class EntryPointTests(unittest.TestCase):
@@ -826,9 +826,10 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(production_policies()[policy.POLICY], policy.interpret_row)
         made = production_projections()
         self.assertIs(type(made), dict)
-        self.assertEqual(made, {policy.POLICY: changes_ci_v1.project})
+        self.assertIs(made[policy.POLICY], changes_ci_v1.project)
+        self.assertEqual(len(made), 2)                                               # U6e: and OpenRouter's
         made.clear()
-        self.assertEqual(len(production_projections()), 1)                           # a fresh dict each time
+        self.assertEqual(len(production_projections()), 2)                           # a fresh dict each time
 
     def test_a_v1_history_is_interpreted_with_its_changes(self):
         frames = (frame(1, {"A": {}, "B": {}}), frame(2, {"A": HALF, "B": {}}), frame(3, {"A": HALF, "B": {}}))
@@ -838,13 +839,16 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(made.changes, changes_ci_v1.project(frames, reduction))
         self.assertEqual(lives(made.changes), [(1, 2, 3, None)])
         self.assertEqual([e.status.current for e in made.evaluations], [True, True])
-        self.assertEqual(made.semantic_digest,
-                         semantic_digest(made.manifest_digest, made.input_digest, made.reductions, made.changes))
+        facts = dict(classifications=made.classifications, zero_rate_facts=made.zero_rate_facts,
+                     unresolved_programs=made.unresolved_programs, free_assessments=made.free_assessments)   # U6e
+        self.assertEqual(made.semantic_digest, semantic_digest(made.manifest_digest, made.input_digest,
+                                                               made.reductions, made.changes, **facts))
         self.assertNotEqual(made.semantic_digest,
-                            semantic_digest(made.manifest_digest, made.input_digest, made.reductions))
+                            semantic_digest(made.manifest_digest, made.input_digest, made.reductions, **facts))
         self.assertEqual(made.semantic_digest, CI_SEMANTIC_DIGEST)
         self.assertEqual(made, interpret_with(POLICY_MANIFEST, production_policies(), {STREAM: frames},
-                                              now=T0 + 3 * DAY, projections=production_projections()))
+                                              now=T0 + 3 * DAY, projections=production_projections(),
+                                              rules=production_rules()))
 
     def test_pr14_changes_do_not_depend_on_now(self):
         frames = (frame(1), frame(2, **HALF), frame(3, **HALF))
@@ -967,7 +971,7 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(len({fingerprint(changes) for changes in variants}), len(variants))
         self.assertEqual(semantic_digest(M_FP, I_FP, good.reductions), fingerprint(()))
         text = encode_tagged(semantic_tree(M_FP, I_FP, good.reductions, (first,)))
-        self.assertTrue(text.endswith(',["a",[' + encode_tagged(tag(first)) + ']]]]'))
+        self.assertTrue(text.endswith(',["a",[' + encode_tagged(tag(first)) + ']]' + ',["a",[]]' * 4 + ']]'))   # U6e
         with mock.patch.object(interpret, "semantic_tree", side_effect=AssertionError("whole tree built")):
             interpret.semantic_digest(M_FP, I_FP, good.reductions, good.changes)
         for function in (semantic_digest, semantic_tree):

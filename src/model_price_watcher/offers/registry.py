@@ -466,8 +466,9 @@ def manifest_digest(manifest: Manifest) -> str:
 
 
 # ---------------------------------------------------------------------------
-# The production manifest (§D.3). Zero emission contracts (AM-7 §7; OI-14) and,
-# until U6, no classification rules (G12).
+# The production manifest (§D.3). Zero emission contracts (AM-7 §7; OI-14) and every
+# classification rule that has code (AM-1 §5), written out here because ``classify`` and
+# ``free`` import this module; a test pins them against ``classify.RULES + (RULE_FREE,)``.
 
 OPENROUTER_ACQUISITION_CONTRACT = "openrouter-models-v1"   # G14: pinned against acquisition._CONTRACT by test
 
@@ -488,5 +489,14 @@ POLICY_MANIFEST: Manifest = Manifest(
         PolicyDeclaration(_CI_V1, PolicyPosture.INTERPRETING, (), ()),
         PolicyDeclaration(_CI_V2, PolicyPosture.EVIDENCE_ONLY, (), ()),
     ),
-    classification_rules=(),
+    classification_rules=(
+        ClassificationRule("cls.normal_list", 1),
+        ClassificationRule("cls.discount.list_effective", 1),
+        ClassificationRule("cls.promotion.established", 1),
+        ClassificationRule("cls.time_limited", 1),
+        ClassificationRule("cls.batch", 1),
+        ClassificationRule("cls.service_tier", 1),
+        ClassificationRule("cls.time_window", 1),
+        ClassificationRule("cls.free.discovery", 1),
+    ),
 )

@@ -266,7 +266,7 @@ class EmissionTests(unittest.TestCase):
 
 
 FICTIONAL_DIGEST = "674f351ce7ef22d73e3c5d7d710481c0effe0088988e46b23f19f3463a4b49d3"
-PRODUCTION_DIGEST = "27380362042ced35461e64d498cfc1774d64f9eb30d51879715a38177629813f"
+PRODUCTION_DIGEST = "cd31b54e3ca58e01d7214038880ed966bff6e10336cfc1cbfe4e987314ab18cd"
 
 
 class ManifestDigestTests(unittest.TestCase):
@@ -340,7 +340,10 @@ class ProductionManifestTests(unittest.TestCase):
                                     "mpw-offers-ci-v2": PolicyPosture.EVIDENCE_ONLY})
         for policy in POLICY_MANIFEST.policies:
             self.assertEqual((policy.discriminator_kinds, policy.emissions), ((), ()))
-        self.assertEqual(POLICY_MANIFEST.classification_rules, ())
+        self.assertEqual([(rule.rule_id, rule.version) for rule in POLICY_MANIFEST.classification_rules], [
+            ("cls.normal_list", 1), ("cls.discount.list_effective", 1), ("cls.promotion.established", 1),
+            ("cls.time_limited", 1), ("cls.batch", 1), ("cls.service_tier", 1), ("cls.time_window", 1),
+            ("cls.free.discovery", 1)])                                             # U6e; AM-1 §5
 
     def test_manifest_is_immutable_and_valid(self):
         self.assertIsNone(validate_manifest(POLICY_MANIFEST))

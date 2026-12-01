@@ -318,7 +318,7 @@ CONTENT_DIGESTS = {
     "example/model:extended": "825569e126a3ccc65b0c6ce90242b04d8d23302b349608066d3ab77c6e7ed379",
     "Example/Model": "b64bd3a3ab61d0bf69a135cb47e67d676db5a06937f49574a890078c24b027b4",
     "example/unknown": "d7dcf7a0f6ea566d93bda8440567bacef5953338b2a52fd829fc0a788e6c119e"}
-FIXTURE_SEMANTIC_DIGEST = "d644af5c7a1957fb4336caa10fed29c820b516c4c01b06994094afa72cadb64c"
+FIXTURE_SEMANTIC_DIGEST = "937412cb8a7da116d3b39b5a5a489f4dd839fbda87830561243149a570af391b"
 
 
 class ProjectionTests(unittest.TestCase):
