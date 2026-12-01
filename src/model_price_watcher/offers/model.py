@@ -1607,3 +1607,85 @@ class FreeDiscovery:
                                                       ApplicabilityState.NO_DECLARED_RESTRICTION))
         if self.current_discoverable is not expected:
             raise ValueError("current_discoverable must be: fresh, and the group applies")
+
+
+# --- Gate 1b U6d: deal candidates (E.7; AM-16) ---
+
+
+DEAL_OUTCOMES = frozenset({SavingsOutcome.QUALIFIED, SavingsOutcome.QUALIFIED_WITH_CONDITIONS})
+
+_QUALIFIER_RANK = {qualifier: index for index, qualifier in enumerate(SavingsQualifier)}
+
+
+@dataclass(frozen=True)
+class DealSaving:
+    """One savings qualification that makes its candidate's offer a deal candidate. It names the
+    qualification; the report holds the qualification with its results, reasons and conditions."""
+
+    qualifier: SavingsQualifier
+    candidate: GroupRef
+    reference: GroupRef
+    outcome: SavingsOutcome
+
+    def __post_init__(self) -> None:
+        _require_type("qualifier", self.qualifier, SavingsQualifier)
+        _require_type("candidate", self.candidate, GroupRef)
+        _require_type("reference", self.reference, GroupRef)
+        _require_type("outcome", self.outcome, SavingsOutcome)
+        if self.outcome not in DEAL_OUTCOMES:
+            raise ValueError("outcome must be QUALIFIED or QUALIFIED_WITH_CONDITIONS")
+
+
+@dataclass(frozen=True)
+class DealFree:
+    """What one currently discoverable FREE price group contributes. The assessment, with every
+    warning, is found in the report by its group index."""
+
+    group_index: int
+    reason: FreeDealReason
+
+    def __post_init__(self) -> None:
+        _require_int("group_index", self.group_index)
+        _require_type("reason", self.reason, FreeDealReason)
+        if self.group_index < 0:
+            raise ValueError("group_index must be >= 0")
+
+
+def deal_saving_sort_key(item: DealSaving) -> tuple:
+    """Qualifier in declaration order, candidate group, then the reference group."""
+    _require_type("item", item, DealSaving)
+    return (_QUALIFIER_RANK[item.qualifier], item.candidate.group_index, item.reference.offer_id,
+            item.reference.occurrence_index, item.reference.group_index)
+
+
+@dataclass(frozen=True)
+class DealCandidate:
+    """§E.7: the one deal entry of an offer, about one occurrence. An observed decrease is a separate
+    label beside the savings and the FREE reasons; no record holds a percentage or a classification."""
+
+    offer_id: str
+    occurrence_index: int
+    savings: tuple[DealSaving, ...]
+    free: tuple[DealFree, ...]
+    observed_decrease: bool
+
+    def __post_init__(self) -> None:
+        _require_type("offer_id", self.offer_id, str)
+        _require_int("occurrence_index", self.occurrence_index)
+        _require_tuple_of("savings", self.savings, DealSaving)
+        _require_tuple_of("free", self.free, DealFree)
+        _require_type("observed_decrease", self.observed_decrease, bool)
+        if self.occurrence_index < 0:
+            raise ValueError("occurrence_index must be >= 0")
+        for item in self.savings:
+            if (item.candidate.offer_id != self.offer_id
+                    or item.candidate.occurrence_index != self.occurrence_index):
+                raise ValueError("every saving's candidate must be a group of this offer's occurrence")
+        keys = [deal_saving_sort_key(item) for item in self.savings]
+        if any(later <= earlier for earlier, later in zip(keys, keys[1:])):
+            raise ValueError("savings must be ordered by deal_saving_sort_key, without repeats")
+        groups = [item.group_index for item in self.free]
+        if any(later <= earlier for earlier, later in zip(groups, groups[1:])):
+            raise ValueError("free must be ordered by group_index, without repeats")
+        if not self.savings and not self.free and not self.observed_decrease:
+            raise ValueError("a deal candidate needs a saving, a FREE reason or an observed decrease")
