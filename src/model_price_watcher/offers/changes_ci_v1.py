@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from model_price_watcher.advertised_detection import analyze_advertised_history
 
-from .canonical import encode_tagged, tag
+from .changes import context_text
 from .identity import offer_id
 from .model import (
     ChangeAggregate, ChangeDirection, Dimension, DimensionChange, DimensionKind, LegacyClearReason, LegacyEvent,
@@ -91,15 +91,6 @@ def _change(change, dimension: Dimension) -> DimensionChange:
                            change.percentage, PercentageStatus[change.percentage_status.value])
 
 
-def _context(state) -> str:
-    """The canonical text of a state with every component amount left out (§E.8)."""
-    groups = tuple((group.applicability,
-                    tuple((c.dimension, c.commercial_role, c.currency, c.unit) for c in group.components))
-                   for group in state.price_groups)
-    return encode_tagged(tag((groups, state.conditions, state.eligibility, state.usage_limits,
-                              state.program_references, state.uninterpreted)))
-
-
 def project(frames: tuple, reduction) -> tuple:
     """One ``ObservedPriceChange`` per legacy decrease event of ``frames``, attached to the occurrences of
     ``reduction`` (a reduction of the same frames), in ``(offer_id, to_occurrence)`` order."""
@@ -121,7 +112,7 @@ def project(frames: tuple, reduction) -> tuple:
         made.append(ObservedPriceChange(
             identifier, later[0] - 1, later[0], event.previous_snapshot_id, event.current_snapshot_id,
             event.observed_at, (_change(event.input, _IN), _change(event.output, _OUT)), ChangeAggregate.DECREASE,
-            _context(before.state) != _context(after.state), LegacyEvent(through, cleared_by)))
+            context_text(before.state) != context_text(after.state), LegacyEvent(through, cleared_by)))
     return tuple(sorted(made, key=lambda item: (item.offer_id, item.to_occurrence)))
 
 
