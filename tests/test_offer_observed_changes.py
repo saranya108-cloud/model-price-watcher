@@ -103,6 +103,11 @@ def history(*states, reasons=None, key=KEY, times=None, presence=Presence.PRESEN
     return Offer(key, identity, model, tuple(occurrences), presence)
 
 
+def modes(made):
+    """The execution mode of each price group of a state, in stored order; None where it is not represented."""
+    return [item.applicability.execution_mode.value for item in made.price_groups]
+
+
 def only(made):
     (found,) = observed_changes(made)
     return found
@@ -180,7 +185,7 @@ class ObservedChangeTests(unittest.TestCase):
             OFFER_ID, 0, 1, 10, 20, T0 + HOUR,
             (DimensionChange(IN, Decimal("2"), Decimal("1"), D.DECREASE, Decimal("50"), P.EXACT),
              DimensionChange(OUT, Decimal("6"), Decimal("6"), D.UNCHANGED, Decimal("0"), P.EXACT)),
-            A.DECREASE, False, None))
+            A.DECREASE, False, None, 0, 0))
         self.assertEqual(change.label, "observed price change")
         self.assertEqual({item.offer_id for item in made.occurrences}, {OFFER_ID})
 
@@ -259,11 +264,12 @@ class ObservedChangeTests(unittest.TestCase):
     def test_a_rate_that_appears_or_disappears_is_unknown(self):
         gone = only(history(state(group("2", "6")), state(group("2", None))))
         self.assertEqual(facts(gone), [(IN, Decimal("2"), Decimal("2"), D.UNCHANGED, Decimal("0"), P.EXACT),
-                                       (OUT, None, None, D.UNKNOWN, None, P.UNKNOWN_PRICE)])
+                                       (OUT, Decimal("6"), None, D.UNKNOWN, None, P.UNKNOWN_PRICE)])
         self.assertEqual((gone.aggregate, gone.context_changed), (A.PARTIAL, True))
         new = only(history(state(group("2", None)), state(group("1", None, comp(REQUEST, "0")))))
         self.assertEqual([item.dimension for item in new.dimension_changes], [IN, REQUEST])
         self.assertEqual([item.direction for item in new.dimension_changes], [D.DECREASE, D.UNKNOWN])
+        self.assertEqual(facts(new)[1], (REQUEST, None, Decimal("0"), D.UNKNOWN, None, P.UNKNOWN_PRICE))
 
     def test_dimensions_are_the_rates_of_either_state_in_dimension_order(self):
         named = lambda name: Dimension(DimensionKind.OTHER, name)
@@ -315,11 +321,58 @@ class ObservedChangeTests(unittest.TestCase):
         self.assertEqual(len(observed_changes(gone)), 1)
         self.assertEqual(observed_changes(history(high)), ())
 
-    def test_a_state_with_more_than_one_price_group_gives_no_change(self):
-        one, two = state(group("2", "6")), state(group("1", "6"), group("0.5", "3", mode="batch"))
-        other = state(group("0.5", "6"), group("0.5", "3", mode="batch"))
-        for before, after in ((one, two), (two, one), (two, other)):
-            self.assertEqual(observed_changes(history(before, after)), ())
+    def test_price_groups_are_paired_by_their_applicability(self):
+        before = state(group("2", "6", mode="realtime"), group("1", "3", mode="batch"))
+        self.assertEqual(modes(before), ["batch", "realtime"])
+        batch_only = only(history(before, state(group("2", "6", mode="realtime"), group("0.5", "3", mode="batch"))))
+        self.assertEqual((batch_only.from_group, batch_only.to_group, batch_only.aggregate,
+                          batch_only.context_changed), (0, 0, A.DECREASE, False))
+        self.assertEqual(facts(batch_only)[0][:4], (IN, Decimal("1"), Decimal("0.5"), D.DECREASE))
+        both = observed_changes(history(before, state(group("3", "6", mode="realtime"),
+                                                      group("0.5", "3", mode="batch"))))
+        self.assertEqual([(item.from_group, item.to_group, item.aggregate, item.context_changed) for item in both],
+                         [(0, 0, A.DECREASE, False), (1, 1, A.INCREASE, False)])
+        self.assertEqual({(item.from_occurrence, item.to_occurrence, item.from_snapshot_id, item.to_snapshot_id,
+                           item.observed_at) for item in both}, {(0, 1, 10, 20, T0 + HOUR)})
+        same = state(group("2", "6", mode="realtime"), group("1", "3", mode="batch"), uninterpreted=(field(),))
+        self.assertEqual(observed_changes(history(before, same)), ())
+
+    def test_a_group_whose_index_moves_is_still_paired(self):
+        before = state(group("2", "6", mode="realtime"), group("1", "3", mode="priority"))
+        after = state(group("1", "6", mode="realtime"), group("1", "3", mode="priority"),
+                      group("0.5", "3", mode="batch"))
+        self.assertEqual((modes(before), modes(after)), (["priority", "realtime"], ["batch", "priority", "realtime"]))
+        found = observed_changes(history(before, after))
+        self.assertEqual([(item.from_group, item.to_group, item.aggregate, item.context_changed) for item in found],
+                         [(1, 2, A.DECREASE, True), (None, 0, A.NONCOMPARABLE, True)])
+        self.assertEqual(facts(found[1]), [(IN, None, Decimal("0.5"), D.UNKNOWN, None, P.UNKNOWN_PRICE),
+                                           (OUT, None, Decimal("3"), D.UNKNOWN, None, P.UNKNOWN_PRICE)])
+
+    def test_a_group_without_a_counterpart_is_reported_as_not_comparable(self):
+        one, two = state(group("2", "6")), state(group("2", "6"), group("0.5", malformed("x"), mode="batch"))
+        self.assertEqual(modes(two), ["batch", None])
+        came = only(history(one, two))
+        self.assertEqual((came.from_group, came.to_group, came.aggregate, came.context_changed),
+                         (None, 0, A.NONCOMPARABLE, True))
+        self.assertEqual(facts(came), [(IN, None, Decimal("0.5"), D.UNKNOWN, None, P.UNKNOWN_PRICE),
+                                       (OUT, None, None, D.UNKNOWN, None, P.UNKNOWN_PRICE)])
+        gone = only(history(two, one))
+        self.assertEqual((gone.from_group, gone.to_group, gone.aggregate, gone.context_changed),
+                         (0, None, A.NONCOMPARABLE, True))
+        self.assertEqual(facts(gone), [(IN, Decimal("0.5"), None, D.UNKNOWN, None, P.UNKNOWN_PRICE),
+                                       (OUT, None, None, D.UNKNOWN, None, P.UNKNOWN_PRICE)])
+        terms = observed_changes(history(state(group("2", "6", mode="realtime"), group("1", "3", mode="batch")),
+                                         state(group("2", "6", mode="realtime"), group("1", "3", mode="flex"))))
+        self.assertEqual([(item.from_group, item.to_group, item.aggregate, item.context_changed) for item in terms],
+                         [(0, None, A.NONCOMPARABLE, True), (None, 0, A.NONCOMPARABLE, True)])
+        claims = PriceGroup(applies("batch"), (comp(IN, "9", CLAIM),))
+        self.assertEqual(observed_changes(history(one, state(group("2", "6"), claims))), ())
+        self.assertEqual(observed_changes(history(state(group("2", "6"), claims), one)), ())
+
+    def test_one_group_on_each_side_is_a_pair_whatever_its_applicability(self):
+        change = only(history(state(group("2", "6", mode="realtime")), state(group("1", "6", mode="batch"))))
+        self.assertEqual((change.from_group, change.to_group, change.aggregate, change.context_changed),
+                         (0, 0, A.DECREASE, True))
 
     def test_a_known_amount_of_the_wrong_kind_is_an_error_anywhere(self):
         good = state(group("2", "6"))
@@ -333,6 +386,35 @@ class ObservedChangeTests(unittest.TestCase):
         for bad in (None, "offer", good):
             with self.assertRaises(TypeError):
                 observed_changes(bad)
+
+    def test_the_group_fields_of_a_change_record(self):
+        made = only(history(state(group("2", "6")), state(group("1", "6"))))
+        down, same = made.dimension_changes
+        gone = (DimensionChange(IN, Decimal("2"), None, D.UNKNOWN, None, P.UNKNOWN_PRICE),)
+        came = (DimensionChange(IN, None, Decimal("2"), D.UNKNOWN, None, P.UNKNOWN_PRICE),)
+
+        def build(from_group, to_group, changes=(down, same), aggregate=A.DECREASE, context=False, legacy=None):
+            return ObservedPriceChange(OFFER_ID, 0, 1, 10, 20, T0 + HOUR, changes, aggregate, context, legacy,
+                                       from_group, to_group)
+
+        self.assertEqual(build(0, 0), made)
+        self.assertEqual((build(3, 1).from_group, build(3, 1).to_group), (3, 1))
+        self.assertIsNone(build(0, None, gone, A.NONCOMPARABLE, True).to_group)
+        self.assertIsNone(build(None, 0, came, A.NONCOMPARABLE, True).from_group)
+        neither = (DimensionChange(IN, None, None, D.UNKNOWN, None, P.UNKNOWN_PRICE),)
+        self.assertEqual(build(0, None, neither, A.NONCOMPARABLE, True).dimension_changes, neither)
+        for bad in (lambda: build(None, None, neither, A.NONCOMPARABLE, True), lambda: build(-1, 0),
+                    lambda: build(0, -1), lambda: build(0, None, came, A.NONCOMPARABLE, True),
+                    lambda: build(None, 0, gone, A.NONCOMPARABLE, True),
+                    lambda: build(0, None, gone, A.NONCOMPARABLE, False),
+                    lambda: build(None, 0, came, A.NONCOMPARABLE, False),
+                    lambda: build(0, None, gone, A.NONCOMPARABLE, True, LegacyEvent(20, None)),
+                    lambda: build(None, 0, came, A.NONCOMPARABLE, True, LegacyEvent(20, None))):
+            with self.assertRaises(ValueError):
+                bad()
+        for bad in ((True, 0), (0, False), ("0", 0), (0, Decimal("0"))):
+            with self.assertRaises(TypeError, msg=bad):
+                build(*bad)
 
     def test_a_change_carries_no_rule_and_no_classification(self):
         change = only(history(state(group("2", "6")), state(group("1", "6"))))
@@ -373,7 +455,7 @@ class DealCandidateTests(unittest.TestCase):
         (assessment,) = assess_free(verified, 0, FREE_RULES)
         self.assertIs(assessment.assurance, FreeAssurance.VERIFIED)
         self.assertEqual(candidate_of(verified, assessments=[assessment]),
-                         DealCandidate(OFFER_ID, 0, (), (DealFree(0, FreeDealReason.FREE_VERIFIED),), False))
+                         DealCandidate(OFFER_ID, 0, (), (DealFree(0, FreeDealReason.FREE_VERIFIED),), ()))
         qualified = history(state(group("0", "0"), usage_limits=(limit(),)))
         (assessment,) = assess_free(qualified, 0, FREE_RULES)
         self.assertIs(assessment.assurance, FreeAssurance.QUALIFIED)
@@ -396,7 +478,7 @@ class DealCandidateTests(unittest.TestCase):
         made = history(state(group("2", "0")), state(group("0", "0")))
         assessments = assess_free(made, 1, FREE_RULES)
         self.assertEqual(candidate_of(made, assessments=assessments),
-                         DealCandidate(OFFER_ID, 1, (), (DealFree(0, FreeDealReason.FREE_VERIFIED),), True))
+                         DealCandidate(OFFER_ID, 1, (), (DealFree(0, FreeDealReason.FREE_VERIFIED),), (0,)))
         stale = evaluate_offer(made, T0 + 60 * 24 * HOUR)
         self.assertIs(stale.status.current, False)
         self.assertIsNone(candidate_of(made, evaluation=stale, assessments=assessments))
@@ -413,7 +495,7 @@ class DealCandidateTests(unittest.TestCase):
         self.assertIs(result.outcome, SavingsOutcome.QUALIFIED)
         self.assertEqual(candidate_of(made, qualifications=[result]), DealCandidate(
             OFFER_ID, 0, (DealSaving(SavingsQualifier.BATCH_SAVINGS, result.candidate, result.reference,
-                                     SavingsOutcome.QUALIFIED),), (), False))
+                                     SavingsOutcome.QUALIFIED),), (), ()))
 
     def test_a_saving_qualified_with_conditions_makes_a_candidate(self):
         regions = state(group("2", "6", mode="realtime", tier="standard", region="us"),
@@ -488,7 +570,7 @@ class DealCandidateTests(unittest.TestCase):
 
     def test_an_observed_decrease_into_the_latest_occurrence(self):
         made = history(state(group("2", "6")), state(group("1", "6")))
-        self.assertEqual(candidate_of(made), DealCandidate(OFFER_ID, 1, (), (), True))
+        self.assertEqual(candidate_of(made), DealCandidate(OFFER_ID, 1, (), (), (0,)))
         for after in (state(group("3", "6")), state(group("1", "7")), state(group("1", malformed("x"))),
                       state(group("1", "6"), uninterpreted=(field(),))):
             self.assertIsNone(candidate_of(history(state(group("2", "6")), after)))
@@ -502,8 +584,8 @@ class DealCandidateTests(unittest.TestCase):
         (change,) = observed_changes(made)
         legacy = lambda cleared: ObservedPriceChange(
             change.offer_id, 0, 1, 10, 20, change.observed_at, change.dimension_changes, change.aggregate, False,
-            LegacyEvent(20, cleared))
-        self.assertIs(candidate_of(made, given=[legacy(None)]).observed_decrease, True)
+            LegacyEvent(20, cleared), 0, 0)
+        self.assertEqual(candidate_of(made, given=[legacy(None)]).observed_decreases, (0,))
         for cleared in LegacyClearReason:
             self.assertIsNone(candidate_of(made, given=[legacy(cleared)]), cleared)
 
@@ -516,12 +598,45 @@ class DealCandidateTests(unittest.TestCase):
         self.assertEqual(len(assessments), 2)
         made_one = history(state(group("2", "0")), state(group("0", "0")))
         found = candidate_of(made_one, assessments=assess_free(made_one, 1, FREE_RULES))
-        self.assertEqual((found.free, found.observed_decrease),
-                         ((DealFree(0, FreeDealReason.FREE_VERIFIED),), True))
+        self.assertEqual((found.free, found.observed_decreases),
+                         ((DealFree(0, FreeDealReason.FREE_VERIFIED),), (0,)))
         both = candidate_of(made, assessments=reversed(assessments))
         self.assertEqual(both.free, (DealFree(0, FreeDealReason.FREE_VERIFIED),
                                      DealFree(1, FreeDealReason.FREE_VERIFIED)))
-        self.assertIs(both.observed_decrease, False)
+        self.assertEqual(both.observed_decreases, ())
+
+    def test_a_decrease_counts_for_its_own_price_group(self):
+        before = state(group("2", "6", mode="realtime"), group("1", "3", mode="batch"))
+        after = state(group("1", "5", mode="realtime"), group("0.5", "3", mode="batch"))
+        self.assertEqual(candidate_of(history(before, after)), DealCandidate(OFFER_ID, 1, (), (), (0, 1)))
+        mixed = state(group("1", "7", mode="realtime"), group("0.5", "3", mode="batch"))
+        self.assertEqual(candidate_of(history(before, mixed)).observed_decreases, (0,))
+        made = history(before, after)
+        self.assertEqual(candidate_of(made, given=reversed(observed_changes(made))).observed_decreases, (0, 1))
+        moved = history(state(group("2", "6", mode="realtime"), group("1", "3", mode="priority")),
+                        state(group("1", "6", mode="realtime"), group("1", "3", mode="priority"),
+                              group("0.5", "3", mode="batch")))
+        self.assertIsNone(candidate_of(moved))
+
+    def test_a_decrease_of_a_group_that_does_not_apply_now_gives_nothing(self):
+        ended = TimeRestriction.bounded(missing(), known(T0 + HOUR + HOUR / 2), missing())
+        before = state(group("2", "6"), group("1", "3", time=ended))
+        after = state(group("2", "6"), group("0.5", "3", time=ended))
+        made = history(before, after)
+        (change,) = observed_changes(made)
+        timed = [index for index, item in enumerate(after.price_groups)
+                 if item.applicability.time_restriction == ended]
+        self.assertEqual((change.to_group, change.aggregate, change.context_changed), (timed[0], A.DECREASE, False))
+        early = evaluate_offer(made, T0 + HOUR + HOUR / 4)
+        self.assertEqual(candidate_of(made, evaluation=early).observed_decreases, (timed[0],))
+        self.assertIs(fresh(made).status.current, True)
+        self.assertIsNone(candidate_of(made))
+        other = history(before, state(group("1", "6"), group("1", "3", time=ended)))
+        (change,) = observed_changes(other)
+        self.assertEqual((change.to_group, change.aggregate, change.context_changed), (1 - timed[0], A.DECREASE, False))
+        self.assertEqual(candidate_of(other).observed_decreases, (1 - timed[0],))
+        self.assertEqual(candidate_of(other, evaluation=evaluate_offer(other, T0 + HOUR + HOUR / 4)).observed_decreases,
+                         (1 - timed[0],))
 
     def test_arguments_must_be_about_the_offer(self):
         made = history(state(group("2", "0")), state(group("0", "0")))
@@ -530,7 +645,11 @@ class DealCandidateTests(unittest.TestCase):
         modes, other_modes = history(two_modes()), history(two_modes(key=OTHER_KEY), key=OTHER_KEY)
         (change,) = observed_changes(made)
         beyond = ObservedPriceChange(OFFER_ID, 1, 2, 20, 30, change.observed_at, change.dimension_changes,
-                                     change.aggregate, False, None)
+                                     change.aggregate, False, None, 0, 0)
+        regroup = lambda first, second: ObservedPriceChange(
+            OFFER_ID, 0, 1, 10, 20, change.observed_at, change.dimension_changes, change.aggregate, False, None,
+            first, second)
+        wider = history(state(group("2", "0")), state(group("0", "0"), group("0", "0", mode="batch")))
         for build in (lambda: candidate_of(made, evaluation=fresh(other)),
                       lambda: candidate_of(made, evaluation=fresh(gone)),
                       lambda: candidate_of(made, assessments=assess_free(other, 1, FREE_RULES)),
@@ -538,12 +657,21 @@ class DealCandidateTests(unittest.TestCase):
                       lambda: candidate_of(made, given=observed_changes(other)),
                       lambda: candidate_of(made, given=[beyond]),
                       lambda: candidate_of(made, given=[change, change]),
+                      lambda: candidate_of(made, given=[regroup(0, 0), regroup(1, 0)]),
+                      lambda: candidate_of(made, given=[regroup(0, 0), regroup(0, 1)]),
+                      lambda: candidate_of(made, given=[regroup(0, 1)]),
+                      lambda: candidate_of(made, evaluation=fresh(wider)),
                       lambda: candidate_of(made, assessments=assess_free(made, 1, FREE_RULES) * 2)):
             with self.assertRaises(ValueError):
                 build()
         stale, stale_modes = evaluate_offer(made, T0 + 60 * 24 * HOUR), evaluate_offer(modes, T0 + 60 * 24 * HOUR)
         self.assertIsNone(candidate_of(made, evaluation=stale, given=[change]))
+        self.assertIsNone(candidate_of(made, evaluation=evaluate_offer(wider, T0 + 60 * 24 * HOUR)))
+        stale_wider = evaluate_offer(wider, T0 + 60 * 24 * HOUR)
         for build in (lambda: candidate_of(made, evaluation=stale, given=[change, change]),
+                      lambda: candidate_of(made, evaluation=stale, given=[regroup(0, 1)]),
+                      lambda: candidate_of(made, evaluation=stale, given=[regroup(0, 0), regroup(1, 0)]),
+                      lambda: candidate_of(wider, evaluation=stale_wider, given=[regroup(0, 0), regroup(0, 1)]),
                       lambda: candidate_of(made, evaluation=stale, given=[beyond]),
                       lambda: candidate_of(made, evaluation=stale, given=observed_changes(other)),
                       lambda: candidate_of(made, evaluation=stale, assessments=assess_free(other, 1, FREE_RULES)),

@@ -20,7 +20,7 @@ IN, OUT = Dimension(DimensionKind.INPUT_TOKENS, None), Dimension(DimensionKind.O
 def change(**replaced):
     fields = dict(offer_id="mpwo1:" + "a" * 64, from_occurrence=0, to_occurrence=1, from_snapshot_id=1,
                   to_snapshot_id=2, observed_at=T0, aggregate=ChangeAggregate.DECREASE, context_changed=False,
-                  legacy=LegacyEvent(2, None), dimension_changes=(
+                  legacy=LegacyEvent(2, None), from_group=0, to_group=0, dimension_changes=(
                       DimensionChange(IN, Decimal("1"), Decimal("0.5"), ChangeDirection.DECREASE, Decimal("50"),
                                       PercentageStatus.EXACT),
                       DimensionChange(OUT, Decimal("2"), Decimal("2"), ChangeDirection.UNCHANGED, Decimal("0"),
@@ -60,7 +60,8 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn("label", [field.name for field in dataclasses.fields(made)])
         self.assertEqual([field.name for field in dataclasses.fields(made)],
                          ["offer_id", "from_occurrence", "to_occurrence", "from_snapshot_id", "to_snapshot_id",
-                          "observed_at", "dimension_changes", "aggregate", "context_changed", "legacy"])
+                          "observed_at", "dimension_changes", "aggregate", "context_changed", "legacy",
+                          "from_group", "to_group"])
         self.assertIsNone(change(legacy=None).legacy)
         with self.assertRaises(dataclasses.FrozenInstanceError): made.aggregate = ChangeAggregate.MIXED
 
@@ -112,7 +113,8 @@ CHANGE_TEXT = (
     '["r","DimensionChange",[["dimension",["r","Dimension",[["kind",["e","OUTPUT_TOKENS"]],["other",["n"]]]]],'
     '["previous",["d","2e0"]],["current",["d","2e0"]],["direction",["e","UNCHANGED"]],["percentage",["d","0"]],'
     '["percentage_status",["e","EXACT"]]]]]]],["aggregate",["e","DECREASE"]],["context_changed",["b",false]],'
-    '["legacy",["r","LegacyEvent",[["active_through_snapshot_id",["d","4e0"]],["cleared_by",["e","INCREASE"]]]]]]]')
+    '["legacy",["r","LegacyEvent",[["active_through_snapshot_id",["d","4e0"]],["cleared_by",["e","INCREASE"]]]]],'
+    '["from_group",["d","0"]],["to_group",["d","0"]]]]')
 
 
 if __name__ == "__main__":

@@ -890,7 +890,12 @@ class LegacyEvent:
 
 @dataclass(frozen=True)
 class ObservedPriceChange:
-    """A price change between two adjacent occurrences of one offer, in one presence episode."""
+    """A price change between two adjacent occurrences of one offer, in one presence episode.
+
+    ``from_group`` and ``to_group`` index the price group the change is about in the earlier and in the
+    later occurrence's state, in stored order; None means the group has no counterpart in that state,
+    and such a change is never comparable, always has a changed context and never comes from the legacy
+    projection."""
 
     offer_id: str
     from_occurrence: int
@@ -902,6 +907,8 @@ class ObservedPriceChange:
     aggregate: ChangeAggregate
     context_changed: bool
     legacy: LegacyEvent | None
+    from_group: int | None
+    to_group: int | None
 
     def __post_init__(self) -> None:
         _require_type("offer_id", self.offer_id, str)
@@ -913,6 +920,8 @@ class ObservedPriceChange:
         _require_type("aggregate", self.aggregate, ChangeAggregate)
         _require_type("context_changed", self.context_changed, bool)
         _require_optional_type("legacy", self.legacy, LegacyEvent)
+        _require_optional_type("from_group", self.from_group, int)
+        _require_optional_type("to_group", self.to_group, int)
         _require_aware_time("observed_at", self.observed_at)
         if self.from_occurrence < 0 or self.to_occurrence != self.from_occurrence + 1:
             raise ValueError("a change joins an occurrence to the next one")
@@ -925,6 +934,19 @@ class ObservedPriceChange:
             raise ValueError("a dimension is named twice")
         if self.aggregate is not aggregate_direction(tuple(item.direction for item in self.dimension_changes)):
             raise ValueError("aggregate must be the aggregate of the component directions")
+        if self.from_group is None and self.to_group is None:
+            raise ValueError("a change is about a price group of at least one of the two states")
+        if any(group is not None and group < 0 for group in (self.from_group, self.to_group)):
+            raise ValueError("from_group and to_group must be >= 0")
+        if self.from_group is None and any(item.previous is not None for item in self.dimension_changes):
+            raise ValueError("a change with no earlier group has no previous amount")
+        if self.to_group is None and any(item.current is not None for item in self.dimension_changes):
+            raise ValueError("a change with no later group has no current amount")
+        if None in (self.from_group, self.to_group):
+            if not self.context_changed:
+                raise ValueError("a group with no counterpart always changes the context")
+            if self.legacy is not None:
+                raise ValueError("a group with no counterpart is never a legacy event")
 
     @property
     def label(self) -> str:
@@ -1660,21 +1682,23 @@ def deal_saving_sort_key(item: DealSaving) -> tuple:
 
 @dataclass(frozen=True)
 class DealCandidate:
-    """§E.7: the one deal entry of an offer, about one occurrence. An observed decrease is a separate
-    label beside the savings and the FREE reasons; no record holds a percentage or a classification."""
+    """§E.7: the one deal entry of an offer, about one occurrence. Observed decreases are a separate
+    label beside the savings and the FREE reasons: ``observed_decreases`` holds the indexes, in that
+    occurrence's state, of the price groups with an observed decrease. No record holds a percentage or
+    a classification."""
 
     offer_id: str
     occurrence_index: int
     savings: tuple[DealSaving, ...]
     free: tuple[DealFree, ...]
-    observed_decrease: bool
+    observed_decreases: tuple[int, ...]
 
     def __post_init__(self) -> None:
         _require_type("offer_id", self.offer_id, str)
         _require_int("occurrence_index", self.occurrence_index)
         _require_tuple_of("savings", self.savings, DealSaving)
         _require_tuple_of("free", self.free, DealFree)
-        _require_type("observed_decrease", self.observed_decrease, bool)
+        _require_tuple_of("observed_decreases", self.observed_decreases, int)
         if self.occurrence_index < 0:
             raise ValueError("occurrence_index must be >= 0")
         for item in self.savings:
@@ -1687,5 +1711,10 @@ class DealCandidate:
         groups = [item.group_index for item in self.free]
         if any(later <= earlier for earlier, later in zip(groups, groups[1:])):
             raise ValueError("free must be ordered by group_index, without repeats")
-        if not self.savings and not self.free and not self.observed_decrease:
+        decreases = self.observed_decreases
+        if any(item < 0 for item in decreases):
+            raise ValueError("observed_decreases must be >= 0")
+        if any(later <= earlier for earlier, later in zip(decreases, decreases[1:])):
+            raise ValueError("observed_decreases must be strictly increasing")
+        if not self.savings and not self.free and not decreases:
             raise ValueError("a deal candidate needs a saving, a FREE reason or an observed decrease")

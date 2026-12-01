@@ -25,6 +25,7 @@ from .model import (
     PercentageStatus, PriceComponent, PriceGroup, SavingsQualification, aggregate_direction, deal_saving_sort_key,
     dimension_sort_key,
 )
+from .temporal import is_applicable
 from .values import Value, ValueState
 
 
@@ -89,22 +90,38 @@ def _known_amount(component: PriceComponent) -> Decimal | None:
 
 def _dimension_change(dimension: Dimension, before: PriceComponent | None,
                       after: PriceComponent | None) -> DimensionChange:
-    """Amounts are compared only in one known billing: the same KNOWN currency and the same KNOWN unit."""
-    previous = current = None
+    """Each side keeps its KNOWN amount, except that two rates are never compared in different or
+    unknown billing: then neither amount is given. A rate on one side only has an UNKNOWN direction."""
+    previous = None if before is None else _known_amount(before)
+    current = None if after is None else _known_amount(after)
     if before is not None and after is not None:
         billing = (before.currency, after.currency, before.unit, after.unit)
-        if (all(item.state is ValueState.KNOWN for item in billing) and _same(before.currency, after.currency)
+        if not (all(item.state is ValueState.KNOWN for item in billing) and _same(before.currency, after.currency)
                 and _same(before.unit, after.unit)):
-            previous, current = _known_amount(before), _known_amount(after)
+            previous = current = None
     result = compare_component(previous=previous, current=current)
     return DimensionChange(dimension, result.previous, result.current, ChangeDirection[result.direction.name],
                            result.percentage, PercentageStatus[result.percentage_status.name])
 
 
+def _pairs(earlier: tuple[PriceGroup, ...], later: tuple[PriceGroup, ...]) -> list[tuple[int | None, int | None]]:
+    """The groups of two states, paired: one group on each side is a pair whatever its applicability;
+    otherwise two groups pair when their applicabilities are the same. A group with no counterpart
+    stands alone. Groups of the earlier state come first, in their order, then the later state's
+    groups that stand alone, in theirs."""
+    if len(earlier) == 1 and len(later) == 1:
+        return [(0, 0)]
+    found = {encode_tagged(tag(group.applicability)): index for index, group in enumerate(later)}
+    pairs = [(index, found.get(encode_tagged(tag(group.applicability)))) for index, group in enumerate(earlier)]
+    paired = {second for _, second in pairs}
+    return pairs + [(None, index) for index in range(len(later)) if index not in paired]
+
+
 def observed_changes(offer: Offer) -> tuple[ObservedPriceChange, ...]:
-    """The observed price changes of ``offer``, in occurrence order. A pair of adjacent occurrences is
-    considered only within one presence episode, in time order, and only when each state has exactly
-    one price group; a pair whose rates are all the same gives no change."""
+    """The observed price changes of ``offer``, in occurrence order, one per price group whose rates
+    changed. A pair of adjacent occurrences is considered only within one presence episode and in time
+    order. Two paired groups whose rates are all the same give no change; a group with a rate and no
+    counterpart always gives one, which is not comparable."""
     if type(offer) is not Offer:
         raise TypeError("offer must be an Offer")
     _check_amounts(offer)
@@ -115,18 +132,23 @@ def observed_changes(offer: Offer) -> tuple[ObservedPriceChange, ...]:
             continue
         if not after.first_observed_at > before.last_observed_at:
             continue
-        if len(before.state.price_groups) != 1 or len(after.state.price_groups) != 1:
-            continue
-        old, new = _rates(before.state.price_groups[0]), _rates(after.state.price_groups[0])
-        dimensions = sorted(set(old) | set(new), key=dimension_sort_key)
-        if all(_same_rate(old.get(dimension), new.get(dimension)) for dimension in dimensions):
-            continue
-        found = tuple(_dimension_change(dimension, old.get(dimension), new.get(dimension))
-                      for dimension in dimensions)
-        made.append(ObservedPriceChange(
-            offer.offer_id, index - 1, index, before.last_snapshot_id, after.first_snapshot_id,
-            after.first_observed_at, found, aggregate_direction(tuple(item.direction for item in found)),
-            context_text(before.state) != context_text(after.state), None))
+        earlier, later = before.state.price_groups, after.state.price_groups
+        context_changed = context_text(before.state) != context_text(after.state)
+        for from_group, to_group in _pairs(earlier, later):
+            old = {} if from_group is None else _rates(earlier[from_group])
+            new = {} if to_group is None else _rates(later[to_group])
+            dimensions = sorted(set(old) | set(new), key=dimension_sort_key)
+            if not dimensions:
+                continue
+            if (from_group is not None and to_group is not None
+                    and all(_same_rate(old.get(dimension), new.get(dimension)) for dimension in dimensions)):
+                continue
+            found = tuple(_dimension_change(dimension, old.get(dimension), new.get(dimension))
+                          for dimension in dimensions)
+            made.append(ObservedPriceChange(
+                offer.offer_id, index - 1, index, before.last_snapshot_id, after.first_snapshot_id,
+                after.first_observed_at, found, aggregate_direction(tuple(item.direction for item in found)),
+                context_changed, None, from_group, to_group))
     return tuple(made)
 
 
@@ -140,8 +162,8 @@ def deal_candidate(offer: Offer, evaluation: OfferEvaluation, *, assessments: tu
                    changes: tuple[ObservedPriceChange, ...]) -> DealCandidate | None:
     """§E.7: the deal entry of ``offer`` at ``evaluation``, about its latest occurrence, or None.
     A reason is a currently discoverable FREE group (AM-16), a qualified saving of a group of the
-    latest occurrence, or an observed decrease into the latest occurrence with an unchanged context.
-    Classifications are not an input."""
+    latest occurrence, or an observed decrease into a group of the latest occurrence that applies now,
+    with an unchanged context. Classifications are not an input."""
     if type(offer) is not Offer:
         raise TypeError("offer must be an Offer")
     if type(evaluation) is not OfferEvaluation:
@@ -163,10 +185,17 @@ def deal_candidate(offer: Offer, evaluation: OfferEvaluation, *, assessments: tu
     if any(item.to_occurrence > latest for item in changes):
         raise ValueError("a change leads into an occurrence the offer does not have")
     into_latest = [item for item in changes if item.to_occurrence == latest]
-    if len(into_latest) > 1:
-        raise ValueError("at most one change leads into the latest occurrence")
+    for name in ("from_group", "to_group"):
+        named = [getattr(item, name) for item in into_latest if getattr(item, name) is not None]
+        if len(set(named)) != len(named):
+            raise ValueError(f"two changes into the latest occurrence name the same {name}")
+    groups = len(offer.occurrences[latest].state.price_groups)
+    if any(item.to_group is not None and item.to_group >= groups for item in into_latest):
+        raise ValueError("a change names a price group the latest occurrence does not have")
     if not evaluation.status.current:
         return None
+    if len(evaluation.group_states) != groups:
+        raise ValueError("the evaluation must have one state per price group of the latest occurrence")
     free = []
     for assessment in assessments:
         reason = free_deal_reason(assessment, free_discovery(offer, assessment, evaluation))
@@ -174,9 +203,11 @@ def deal_candidate(offer: Offer, evaluation: OfferEvaluation, *, assessments: tu
             free.append(DealFree(assessment.group_index, reason))
     savings = [DealSaving(item.qualifier, item.candidate, item.reference, item.outcome) for item in qualifications
                if item.candidate.occurrence_index == latest and item.outcome in DEAL_OUTCOMES]
-    decrease = any(item.aggregate is ChangeAggregate.DECREASE and not item.context_changed
-                   and (item.legacy is None or item.legacy.cleared_by is None) for item in into_latest)
-    if not free and not savings and not decrease:
+    decreases = [item.to_group for item in into_latest
+                 if item.to_group is not None and item.aggregate is ChangeAggregate.DECREASE
+                 and not item.context_changed and (item.legacy is None or item.legacy.cleared_by is None)
+                 and is_applicable(evaluation.group_states[item.to_group])]
+    if not free and not savings and not decreases:
         return None
     return DealCandidate(offer.offer_id, latest, tuple(sorted(savings, key=deal_saving_sort_key)),
-                         tuple(sorted(free, key=lambda item: item.group_index)), decrease)
+                         tuple(sorted(free, key=lambda item: item.group_index)), tuple(sorted(decreases)))

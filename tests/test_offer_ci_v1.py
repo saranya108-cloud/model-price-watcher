@@ -550,7 +550,7 @@ class LegacyProjectionTests(unittest.TestCase):
                              PercentageStatus.EXACT),
              DimensionChange(OUT, Decimal("2"), Decimal("2"), ChangeDirection.UNCHANGED, Decimal("0"),
                              PercentageStatus.EXACT)),
-            ChangeAggregate.DECREASE, False, LegacyEvent(2, None)))
+            ChangeAggregate.DECREASE, False, LegacyEvent(2, None), 0, 0))
         longer = first + (frame(3, **HALF), frame(4, **HALF))
         self.assertEqual(project(*longer), (dataclasses.replace(made, legacy=LegacyEvent(4, None)),))
         self.assertEqual(changes_ci_v1.current_events(project(*longer)), project(*longer))     # AM-12 §4
@@ -818,7 +818,7 @@ def report(*frames, now=None):
 
 
 M_FP, I_FP = "m" * 64, "i" * 64
-CI_SEMANTIC_DIGEST = "c178a49c1098afb57de21b872ccc1ffe9aba8c7f7de82b8a940513b62ce38efc"
+CI_SEMANTIC_DIGEST = "72906b680a9fb21740baf88b19b332a4ff2b5a5ba2503238c8e3042dfb1748b2"
 
 
 class EntryPointTests(unittest.TestCase):
@@ -939,7 +939,7 @@ class EntryPointTests(unittest.TestCase):
         gap = report(frame(1), frame(2, {}), frame(3, **HALF))
         (offer,) = gap.offers
         across = ObservedPriceChange(offer.offer_id, 0, 1, 1, 3, T0 + 3 * DAY, first.dimension_changes,
-                                     ChangeAggregate.DECREASE, False, None)
+                                     ChangeAggregate.DECREASE, False, None, 0, 0)
         with self.assertRaises(ValueError): dataclasses.replace(gap, changes=(across,))     # two presence episodes
 
     def test_semantic_digest_covers_every_field_of_a_change(self):

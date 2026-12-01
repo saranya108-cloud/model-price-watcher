@@ -112,7 +112,7 @@ def project(frames: tuple, reduction) -> tuple:
         made.append(ObservedPriceChange(
             identifier, later[0] - 1, later[0], event.previous_snapshot_id, event.current_snapshot_id,
             event.observed_at, (_change(event.input, _IN), _change(event.output, _OUT)), ChangeAggregate.DECREASE,
-            context_text(before.state) != context_text(after.state), LegacyEvent(through, cleared_by)))
+            context_text(before.state) != context_text(after.state), LegacyEvent(through, cleared_by), 0, 0))
     return tuple(sorted(made, key=lambda item: (item.offer_id, item.to_occurrence)))
 
 

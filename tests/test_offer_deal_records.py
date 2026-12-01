@@ -19,16 +19,17 @@ GOLDEN = ('["r","DealCandidate",[["offer_id",["s","mpwo1:' + "a" * 64 + '"]],["o
           '["d","1e0"]]]]],'
           '["reference",["r","GroupRef",[["offer_id",["s","mpwo1:' + "a" * 64 + '"]],["occurrence_index",["d","2e0"]],'
           '["group_index",["d","0"]]]]],["outcome",["e","QUALIFIED"]]]]]]],["free",["a",[["r","DealFree",'
-          '[["group_index",["d","0"]],["reason",["e","FREE_VERIFIED"]]]]]]],["observed_decrease",["b",true]]]]')
+          '[["group_index",["d","0"]],["reason",["e","FREE_VERIFIED"]]]]]]],["observed_decreases",["a",[["d","0"],'
+          '["d","2e0"]]]]]]')
 
 
 def saving(qualifier=Q.BATCH_SAVINGS, group=1, reference=None, outcome=O.QUALIFIED, occurrence=2, offer=OFFER):
     return DealSaving(qualifier, GroupRef(offer, occurrence, group), reference or GroupRef(OFFER, 2, 0), outcome)
 
 
-def candidate(savings=(), free=(), observed_decrease=False, **changes):
+def candidate(savings=(), free=(), observed_decreases=(), **changes):
     fields = dict(offer_id=OFFER, occurrence_index=2, savings=tuple(savings), free=tuple(free),
-                  observed_decrease=observed_decrease)
+                  observed_decreases=tuple(observed_decreases))
     fields.update(changes)
     return DealCandidate(**fields)
 
@@ -39,11 +40,11 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(names(DealSaving), ["qualifier", "candidate", "reference", "outcome"])
         self.assertEqual(names(DealFree), ["group_index", "reason"])
         self.assertEqual(names(DealCandidate), ["offer_id", "occurrence_index", "savings", "free",
-                                                "observed_decrease"])
+                                                "observed_decreases"])
         self.assertEqual(DEAL_OUTCOMES, frozenset({O.QUALIFIED, O.QUALIFIED_WITH_CONDITIONS}))
 
     def test_golden_tagged_text(self):
-        made = candidate([saving()], [DealFree(0, VERIFIED)], True)
+        made = candidate([saving()], [DealFree(0, VERIFIED)], [0, 2])
         self.assertEqual(encode_tagged(tag(made)), GOLDEN)
 
     def test_no_record_holds_a_percentage_or_a_classification(self):
@@ -92,7 +93,7 @@ class DealCandidateTests(unittest.TestCase):
     def test_each_reason_alone_is_enough(self):
         self.assertEqual(candidate([saving()]).savings, (saving(),))
         self.assertEqual(candidate(free=[DealFree(0, VERIFIED)]).free, (DealFree(0, VERIFIED),))
-        self.assertIs(candidate(observed_decrease=True).observed_decrease, True)
+        self.assertEqual(candidate(observed_decreases=[1]).observed_decreases, (1,))
         with self.assertRaises(ValueError):
             candidate()
 
@@ -116,15 +117,22 @@ class DealCandidateTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 candidate(free=bad)
 
+    def test_observed_decreases_are_group_indexes_in_order(self):
+        self.assertEqual(candidate(observed_decreases=[0, 1, 4]).observed_decreases, (0, 1, 4))
+        for bad in ([1, 0], [0, 0], [-1], [-1, 0]):
+            with self.assertRaises(ValueError, msg=bad):
+                candidate(observed_decreases=bad)
+
     def test_values_are_checked(self):
         good = dict(offer_id=OFFER, occurrence_index=2, savings=(saving(),), free=(DealFree(0, VERIFIED),),
-                    observed_decrease=True)
+                    observed_decreases=(0,))
         self.assertEqual(DealCandidate(**good).occurrence_index, 2)
         with self.assertRaises(ValueError):
             DealCandidate(**{**good, "occurrence_index": -1, "savings": ()})
         for bad in (dict(offer_id=1), dict(occurrence_index="2"), dict(occurrence_index=True), dict(savings=[saving()]),
                     dict(savings=("s",)), dict(free=[DealFree(0, VERIFIED)]), dict(free=(0,)),
-                    dict(observed_decrease=1), dict(observed_decrease=None)):
+                    dict(observed_decreases=[0]), dict(observed_decreases=(True,)), dict(observed_decreases=("0",)),
+                    dict(observed_decreases=True), dict(observed_decreases=None)):
             with self.assertRaises(TypeError, msg=bad):
                 DealCandidate(**{**good, **bad})
 
