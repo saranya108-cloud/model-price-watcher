@@ -152,6 +152,13 @@ def observed_changes(offer: Offer) -> tuple[ObservedPriceChange, ...]:
     return tuple(made)
 
 
+def project_observed(frames: tuple, reduction) -> tuple:
+    """The change projection of a policy that has no legacy projection (§E.8; AM-12 §1): the observed
+    changes of every offer of ``reduction``, in its offer order. ``frames`` is not read; the signature
+    is that of ``changes_ci_v1.project``."""
+    return tuple(change for offer in reduction.offers for change in observed_changes(offer))
+
+
 def _require_tuple_of(name: str, value: object, kind: type) -> None:
     if type(value) is not tuple or any(type(item) is not kind for item in value):
         raise TypeError(f"{name} must be a tuple of {kind.__name__}")

@@ -25,10 +25,11 @@ from .canonical import encode_tagged, tag
 from .identity import content_tree
 from .interpret import evaluate_offer
 from .model import (
-    ASSUMPTION_OTHER_CHARGES_UNRESOLVED, ApplicabilityState, BillingUnit, CommercialRole, ComparisonCondition,
-    ComparisonDirection, ComparisonReason, ComponentComparison, ComponentRef, Dimension, DimensionKind,
-    FreshnessState, GroupRef, Offer, OfferState, PercentageStatus, Presence, PriceComponent, PriceGroup,
-    SavingsQualifier, comparison_status,
+    ASSUMPTION_OTHER_CHARGES_UNRESOLVED, DEFINING_DIFFERENCE, EXECUTION_MODE_BATCH, EXECUTION_MODE_REALTIME,
+    SERVICE_TIER_STANDARD, ApplicabilityState, BillingUnit, CommercialRole, ComparisonCondition, ComparisonDirection,
+    ComparisonReason, ComponentComparison, ComponentRef, Dimension, DimensionKind, FreshnessState, GroupRef, Offer,
+    OfferState, PercentageStatus, Presence, PriceComponent, PriceGroup, ProgramReferenceKind, SavingsOutcome,
+    SavingsQualification, SavingsQualifier, SavingsReason, TimeRestrictionKind, comparison_status, savings_outcome,
 )
 from .temporal import evaluate_restriction, require_now
 from .values import FieldClass, ValueState
@@ -352,11 +353,6 @@ def compare_offer_component(left: GroupSubject, right: GroupSubject, *, left_dim
 
 
 # --- Savings qualification (§E.3; AM-10 §1–§6) ---
-
-from .model import (  # noqa: E402  (the savings names, imported beside the code that uses them)
-    DEFINING_DIFFERENCE, EXECUTION_MODE_BATCH, EXECUTION_MODE_REALTIME, SERVICE_TIER_STANDARD,
-    ProgramReferenceKind, SavingsQualification, SavingsOutcome, SavingsReason, TimeRestrictionKind, savings_outcome,
-)
 
 _ROLE_PAIR_QUALIFIERS = frozenset({SavingsQualifier.DISCOUNT_SAVINGS, SavingsQualifier.PROMOTION_SAVINGS})
 _CHARGE_ROLES = frozenset({CommercialRole.LIST, CommercialRole.EFFECTIVE})

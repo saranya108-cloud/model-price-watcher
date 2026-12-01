@@ -36,6 +36,7 @@ CHANNEL_ID = "openrouter.api"
 PRIMARY_SCOPE = (DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS)
 BILLING_SCOPE_ROOT = "$.pricing"
 BILLING_SCOPE_COMPLETE = True
+BILLING_SCOPE_LABEL = "openrouter_catalog_pricing_record"
 CHARGE_POSSIBLE_FIELD_PATHS = ()
 APPLICABILITY_REQUIREMENTS = ("execution_mode", "service_tier")
 SUPPORTED_SCENARIOS = ()

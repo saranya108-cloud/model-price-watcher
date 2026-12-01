@@ -9,8 +9,8 @@ through storage's public reader, in one read transaction.
 ``input_tree`` and ``semantic_tree`` are the definitions of their fingerprints;
 ``input_digest`` and ``semantic_digest`` produce the same digests one snapshot
 (or offer) at a time, so a long history is never held in tree form (H9, T8).
-``reduce`` imports this module, so this module imports ``reduce`` only inside
-functions (T15).
+``reduce`` and ``compare`` import this module, so this module imports them only
+inside functions (T15).
 """
 
 from __future__ import annotations
@@ -27,10 +27,12 @@ from model_price_watcher.storage import ObservationRecord, SnapshotRecord, get_s
 
 from . import changes_ci_v1
 from .canonical import Tagged, canonical_number, canonical_timestamp, digest, encode_tagged, tag
+from .free import FreeRules
 from .identity import content_tree, identity_tree
 from .model import (
-    IDENTITY_SCHEME, CurrentStatus, FreshnessAssessment, FreshnessBasisKind, FreshnessCategory, ObservedPriceChange,
-    Offer, OfferEvaluation, Presence, SnapshotInterpretation, StateOccurrence,
+    IDENTITY_SCHEME, BillingScope, CurrentStatus, Dimension, FreshnessAssessment, FreshnessBasisKind,
+    FreshnessCategory, ObservedPriceChange, Offer, OfferEvaluation, Presence, SnapshotInterpretation,
+    StateOccurrence,
 )
 from .policies import ci_v1, ci_v2, openrouter
 from .registry import POLICY_MANIFEST, Manifest, declaration_for, manifest_digest
@@ -493,6 +495,36 @@ def production_policies() -> dict:
 def production_projections() -> dict:
     """The change projections that have code, by the policy they serve, as a new dict on every call."""
     return {ci_v1.POLICY: changes_ci_v1.project}
+
+
+@dataclass(frozen=True)
+class PolicyRules:
+    """One policy's comparison rules and FREE declarations (AM-3 §1–§3; AM-10 §1)."""
+
+    comparison: ComparisonRules
+    free: FreeRules
+
+    def __post_init__(self) -> None:
+        from .compare import ComparisonRules                                 # T15
+
+        _require_type("comparison", self.comparison, ComparisonRules)
+        _require_type("free", self.free, FreeRules)
+
+
+def production_rules() -> dict:
+    """The rules of every policy that interprets, built from the declarations of its policy version,
+    as a new dict on every call (AM-3 §1–§2; AM-6 §1, §4; AM-10 §1)."""
+    from .compare import uniform_rules                                       # T15
+
+    def rules(policy, label: str) -> PolicyRules:
+        dimensions = tuple(Dimension(kind, None) for kind in policy.PRIMARY_SCOPE)
+        scope = BillingScope(label, policy.BILLING_SCOPE_ROOT, policy.BILLING_SCOPE_COMPLETE)
+        return PolicyRules(uniform_rules(policy.PRIMARY_SCOPE, policy.APPLICABILITY_REQUIREMENTS,
+                                         policy.SUPPORTED_SCENARIOS),
+                           FreeRules(dimensions, scope, (), (), ()))
+
+    return {ci_v1.POLICY: rules(ci_v1, ci_v1.PARTIAL_RATE_SCOPE_CODE),
+            openrouter.POLICY: rules(openrouter, openrouter.BILLING_SCOPE_LABEL)}
 
 
 def _check_projections(manifest: Manifest, projections: object) -> dict:
