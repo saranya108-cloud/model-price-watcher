@@ -3,9 +3,10 @@ Normative Amendment 1 §3 and §4). Tests only: this unit adds no behavior.
 
 Three things live here. MATRIX names, for every ID of the reconciled matrix, the tests that prove
 it, and TraceabilityTests keeps that table honest. The other classes prove through the report what
-the earlier units proved only where each rule lives (PF-1, OI-3 to OI-6, OI-8 to OI-10, OI-12, GB-2,
-CS-2, CS-3, CS-6, CS-7, CS-12, CS-13, FD-11, FD-17, FD-20, TP-4), pin the readings of CS-13, CS-16 and
-FD-1, widen the boundary scan of GB-1, and record the rows that ask for no new assertion (GB-4, PF-6).
+the earlier units proved only where each rule lives (PF-1, PF-8, OI-3 to OI-6, OI-8 to OI-10, OI-12,
+GB-2, CS-2, CS-3, CS-6, CS-7, CS-12, CS-13, FD-10, FD-11, FD-17, FD-20, PR-9, TP-4), pin the readings of
+CS-13, CS-16, FD-1 and OI-8, widen the boundary scan of GB-1, and record the rows that ask for no new
+assertion (GB-4, PF-6).
 
 Readings ruled by the Human Chair on December 2, 2026. CS-13: Gate 1b emits no wording, so "wording
 limited to dominance" is a Phase B requirement; here the savings record is pinned to hold no free
@@ -16,6 +17,17 @@ revisit the row. FD-1: "nothing unresolved" means nothing unresolved in the pric
 limit that is not stated is always reported as unknown (FD-3). PR-14: the stale half is proven; the
 expired half cannot be reached, because the Cheaper Inference v1 policy emits no end that can pass.
 
+Reading ruled by the Human Chair on December 4, 2026. OI-8 is a rule of identity and of stored
+content: a program whose meaning is not established never splits the offer, the prices are stored as
+the source states them and none is combined with another, the report names the program as
+unresolved on the occurrence every claim about that offer rests on, and no claim is made that rests
+on the program itself (no PROMOTION classification, no PROMOTION_SAVINGS). A saving that the stated
+prices show by themselves is still reported; showing the unresolved program beside it is Phase B's.
+
+PF-8 through interpretation: both production feeds refuse a number where they expect text, so the
+pair 0 and "0" can reach a content digest only through the fictional policy, which keeps the value
+as it was read.
+
 PF-6 (transport whitespace): storage keeps each row as parsed values, never as the text that was
 received, so whitespace in transport cannot reach any digest. There is nothing to compare; the test
 pins the stored record layouts that make it so."""
@@ -23,6 +35,7 @@ pins the stored record layouts that make it so."""
 import ast
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -83,6 +96,9 @@ SAVINGS = uniform_rules((DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS
 STRICT = uniform_rules((DimensionKind.INPUT_TOKENS, DimensionKind.OUTPUT_TOKENS),
                        ("execution_mode", "service_tier"), ())            # what both production policies declare
 FREE = FreeRules((IN, OUT), BillingScope("fictional_pricing_record", "$.pricing", True), (), (), ())
+# The fictional policy's one reviewed CHARGE_POSSIBLE rule (AM-9 §2): it names the field path of the
+# request fee. Every other uninterpreted pricing field is TERMS_POSSIBLE, whatever its shape.
+CHARGE_POSSIBLE_FIELD_PATHS = ("$.pricing.request",)
 
 
 def manifest(ref=REF):
@@ -102,14 +118,14 @@ def g(inp="2", out="6", *, mode=None, tier=None, band=None, end=None, sale=None)
     return {"rates": rates, "mode": mode, "tier": tier, "band": band, "end": end}
 
 
-def row(*groups, programs=(), audience=None, limit=None, fields=(), fees=(), conditions=None, products=None):
+def row(*groups, programs=(), audience=None, limit=None, fields=None, conditions=None, products=None):
     """A raw row. ``programs`` holds (reference, established) pairs; ``audience`` is who may buy;
-    ``limit`` is a known request allowance; ``fields`` names uninterpreted pricing fields and ``fees``
-    names fields that the policy's reviewed rule classes as possible charges; ``conditions`` maps a
-    condition name to its stated value; ``products`` maps a product name to the row of the product
-    offer sold under the same catalog id."""
+    ``limit`` is a known request allowance; ``fields`` maps the name of an uninterpreted pricing field
+    to its raw value, which the policy keeps as it is and classes by its reviewed rule; ``conditions``
+    maps a condition name to its stated value; ``products`` maps a product name to the row of the
+    product offer sold under the same catalog id."""
     return {"groups": list(groups) or [g()], "programs": [list(item) for item in programs], "audience": audience,
-            "limit": limit, "fields": list(fields), "fees": list(fees), "conditions": dict(conditions or {}),
+            "limit": limit, "fields": dict(fields or {}), "conditions": dict(conditions or {}),
             "products": dict(products or {})}
 
 
@@ -145,14 +161,14 @@ def policy(rule_id="fictional.rate", ref=REF):
         eligibility = () if raw["audience"] is None else (Eligibility(known(raw["audience"]), ()),)
         limits = () if raw["limit"] is None else (
             UsageLimit("requests", known(Decimal(raw["limit"])), known("day"), provenance),)
-        fields = tuple(uninterpreted_field("$.pricing." + name, "0", FieldClass.TERMS_POSSIBLE)
-                       for name in raw["fields"])
-        fees = tuple(uninterpreted_field("$.pricing." + name, "0.01", FieldClass.CHARGE_POSSIBLE)
-                     for name in raw["fees"])
+        fields = tuple(
+            uninterpreted_field(path, value, FieldClass.CHARGE_POSSIBLE if path in CHARGE_POSSIBLE_FIELD_PATHS
+                                else FieldClass.TERMS_POSSIBLE)
+            for path, value in sorted(("$.pricing." + name, value) for name, value in raw["fields"].items()))
         conditions = tuple(Condition(name, known(value)) for name, value in raw["conditions"].items())
         key = OfferKey(IDENTITY_SCHEME, snapshot.provider, snapshot.provider + ".api", record.offering_id, product)
         state = build_offer_state(offer_id(key), price_groups=tuple(groups), program_references=programs,
-                                  eligibility=eligibility, usage_limits=limits, uninterpreted=fields + fees,
+                                  eligibility=eligibility, usage_limits=limits, uninterpreted=fields,
                                   conditions=conditions)
         return EmittedOffer(key, state, missing())
     return interpret_row
@@ -215,8 +231,9 @@ class ProvenanceThroughTheReportTests(unittest.TestCase):
                "changes", "free_discoveries", "deal_candidates")
 
     def assert_resolves(self, made, history, policies):
-        """Every evidence ref names a row that was read, every provenance record names a declared policy,
-        and every derived record names an offer, an occurrence and a price group that the report holds."""
+        """Every evidence ref names a row that was read, every provenance record holds evidence of its own
+        and names a declared policy, every classification and assessment is justified, and every derived
+        record names an offer, an occurrence and a price group that the report holds."""
         rows = rows_read(history)
         refs = [item for item in walk((made.reductions, made.classifications, made.free_assessments))
                 if type(item) is EvidenceRef]
@@ -225,6 +242,9 @@ class ProvenanceThroughTheReportTests(unittest.TestCase):
             self.assertIn((ref.snapshot_provider, ref.snapshot_id, ref.offering_id), rows)
         records = [item for item in walk(made.reductions) if type(item) is ProvenanceRecord]
         self.assertTrue(records)
+        for item in records:                                                       # none rests on nothing
+            self.assertTrue(item.evidence)
+            self.assertEqual({type(ref) for ref in item.evidence}, {EvidenceRef})
         self.assertEqual({item.policy for item in records}, policies)
         self.assertEqual({item.source_policy for item in records}, {None})        # the field is always there
         offers = {offer.offer_id: offer for offer in made.offers}
@@ -241,6 +261,7 @@ class ProvenanceThroughTheReportTests(unittest.TestCase):
             held(item.offer_id, item.occurrence_index, item.group_index)
         for item in made.classifications + made.free_assessments:
             occurrence = offers[item.offer_id].occurrences[item.occurrence_index]
+            self.assertTrue(occurrence.evidence)
             self.assertEqual(item.justification, (occurrence.evidence[-1],))
         for item in made.unresolved_programs:
             state = held(item.offer_id, item.occurrence_index)
@@ -337,23 +358,68 @@ class IdentityThroughTheReducerTests(unittest.TestCase):
         rules = lambda made: {item.rule_id for item in walk(made.reductions) if type(item) is ProvenanceRecord}
         self.assertEqual((rules(base), rules(other_rule)), ({"fictional.rate"}, {"another.rule"}))
 
+    def test_pf8_a_number_and_its_text_are_different_content(self):
+        """PF-8 through interpretation: 0 and "0" in ``source_record`` give different input digests and,
+        once the policy has kept the value, different content digests, so the reducer sees a change."""
+        number, written = ({"a": row(fields={"surcharge": value})} for value in (0, "0"))
+        self.assertNotEqual(number["a"]["fields"], written["a"]["fields"])
+        first, second = (report({"fictional": (snap(1, rows),)}) for rows in (number, written))
+        self.assertNotEqual(first.input_digest, second.input_digest)
+        (left,), (right,) = (made.offers[0].occurrences for made in (first, second))
+        self.assertEqual(left.offer_id, right.offer_id)
+        self.assertNotEqual(left.content_digest, right.content_digest)
+        self.assertEqual([[field.field_path for field in item.state.uninterpreted] for item in (left, right)],
+                         [["$.pricing.surcharge"]] * 2)
+        self.assertNotEqual(left.state.uninterpreted, right.state.uninterpreted)
+        (offer,) = report({"fictional": (snap(1, number), snap(2, written), snap(3, written))}).offers
+        self.assertEqual([(item.content_digest, item.close_reason, item.first_snapshot_id, item.last_snapshot_id)
+                          for item in offer.occurrences],
+                         [(left.content_digest, CloseReason.CONTENT_CHANGED, 1, 1),
+                          (right.content_digest, CloseReason.OPEN, 2, 3)])
+        (same,) = report({"fictional": (snap(1, written), snap(2, written))}).offers
+        self.assertEqual([item.content_digest for item in same.occurrences], [right.content_digest])
+
     def test_oi8_an_unestablished_program_merges_no_price(self):
-        raw = row(g("2", "6", sale=("1", "6")), programs=(("vip", False),))
-        made = report({"fictional": (snap(1, {"a": raw}),)})
-        (offer,) = made.offers                                                     # not split
-        (fact,) = made.unresolved_programs
-        self.assertEqual((fact.offer_id, fact.occurrence_index, fact.reference, fact.kind),
-                         (offer.offer_id, 0, "vip", ProgramReferenceKind.PROMOTION))
-        (group,) = offer.occurrences[0].state.price_groups                         # and nothing merged
-        self.assertEqual(sorted((item.dimension.kind.name, item.commercial_role.name, item.amount.value)
-                                for item in group.components),
-                         [("INPUT_TOKENS", "EFFECTIVE", Decimal("1")), ("INPUT_TOKENS", "LIST", Decimal("2")),
-                          ("OUTPUT_TOKENS", "EFFECTIVE", Decimal("6")), ("OUTPUT_TOKENS", "LIST", Decimal("6"))])
-        self.assertEqual([item.kind for item in made.classifications], [K.NORMAL_LIST, K.DISCOUNT])
-        self.assertEqual([item.qualifier for item in made.qualifications], [Q.DISCOUNT_SAVINGS])
-        plain = report({"fictional": (snap(1, {"a": row(g("2", "6", sale=("1", "6")))}),)})
-        self.assertEqual(plain.offers[0].offer_id, offer.offer_id)                 # the program is not identity
+        """OI-8 as the module docstring reads it. Two programs of unsettled meaning beside a list price
+        and a sale price: one offer, the four stated rates stored as stated, both programs reported on
+        the occurrence, and no claim that rests on a program."""
+        groups = (g("2", "6", sale=("1", "6")),)
+        rates = lambda offer: [sorted((item.dimension.kind.name, item.commercial_role.name, item.amount.value)
+                                      for item in group.components)
+                               for group in offer.occurrences[0].state.price_groups]
+        stated = [[("INPUT_TOKENS", "EFFECTIVE", Decimal("1")), ("INPUT_TOKENS", "LIST", Decimal("2")),
+                   ("OUTPUT_TOKENS", "EFFECTIVE", Decimal("6")), ("OUTPUT_TOKENS", "LIST", Decimal("6"))]]
+        plain = report({"fictional": (snap(1, {"a": row(*groups)}),)})
+        for programs in ((("vip", False),), (("vip", False), ("gold", False))):
+            with self.subTest(programs=programs):
+                made = report({"fictional": (snap(1, {"a": row(*groups, programs=programs)}),)})
+                (offer,) = made.offers                                             # not split
+                self.assertEqual(offer.offer_id, plain.offers[0].offer_id)         # the program is not identity
+                self.assertEqual(rates(offer), stated)                             # and nothing merged
+                self.assertEqual(rates(offer), rates(plain.offers[0]))
+                self.assertEqual(sorted((item.offer_id, item.occurrence_index, item.reference, item.kind, item.code)
+                                        for item in made.unresolved_programs),
+                                 sorted((offer.offer_id, 0, name, ProgramReferenceKind.PROMOTION,
+                                         "program_applicability_unresolved") for name, _ in programs))
+                self.assertEqual([item.kind for item in made.classifications], [K.NORMAL_LIST, K.DISCOUNT])
+                self.assertEqual([item.qualifier for item in made.qualifications], [Q.DISCOUNT_SAVINGS])
+                (candidate,) = made.deal_candidates                # the stated saving, on the occurrence
+                self.assertEqual((candidate.offer_id, candidate.occurrence_index,           # the report marks
+                                  [item.qualifier for item in candidate.savings]),
+                                 (offer.offer_id, 0, [Q.DISCOUNT_SAVINGS]))
+                self.assertEqual({(item.offer_id, item.occurrence_index) for item in made.unresolved_programs},
+                                 {(candidate.offer_id, candidate.occurrence_index)})
         self.assertEqual(plain.unresolved_programs, ())
+        settled = report({"fictional": (snap(1, {"a": row(*groups, programs=(("vip", False), ("gold", True)))}),)})
+        self.assertEqual([item.reference for item in settled.unresolved_programs], ["vip"])
+        self.assertEqual([item.kind for item in settled.classifications], [K.NORMAL_LIST, K.DISCOUNT, K.PROMOTION])
+        self.assertEqual([item.qualifier for item in settled.qualifications],        # only the settled program
+                         [Q.DISCOUNT_SAVINGS, Q.PROMOTION_SAVINGS])
+        (promotion,) = [item for item in settled.classifications if item.kind is K.PROMOTION]
+        (gold,) = [index for index, item in enumerate(settled.offers[0].occurrences[0].state.program_references)
+                   if item.reference == "gold"]
+        self.assertEqual(promotion.depends_on, (f"$.program_references[{gold}]",))
+        self.assertEqual(settled.offers[0].offer_id, plain.offers[0].offer_id)
 
     def test_oi9_oi12_identity_ignores_policy_version_and_product_rule(self):
         rows = {"a": row(g("2", "6", mode="realtime"), products={"batch": row(g("1", "6", mode="batch"))})}
@@ -486,20 +552,37 @@ class SavingsThroughTheReportTests(unittest.TestCase):
                           (ComparisonCondition.CONDITIONS_DIFFER,)))
 
     def test_cs3_a_policy_rule_classes_a_request_fee_as_a_possible_charge(self):
-        raw = row(g("1", "6", mode="batch", tier="standard"), g("2", "6", mode="realtime", tier="standard"),
-                  fees=("request",))
-        made = report({"fictional": (snap(1, {"a": raw}),)})
-        (field,) = named(made, "a").occurrences[0].state.uninterpreted
-        self.assertEqual((field.field_path, field.field_class), ("$.pricing.request", FieldClass.CHARGE_POSSIBLE))
-        (found,) = made.qualifications
-        self.assertEqual((found.qualifier, found.outcome, found.reasons),
-                         (Q.BATCH_SAVINGS, O.INSUFFICIENT_EVIDENCE, (SR.OTHER_CHARGES_UNRESOLVED,)))
-        self.assertEqual([(item.direction, item.assumptions, item.reasons) for item in found.component_results],
-                         [(ComparisonDirection.LOWER, ("other_charges_unresolved",), ()),
-                          (ComparisonDirection.EQUAL, ("other_charges_unresolved",), ())])
-        self.assertEqual(made.deal_candidates, ())
-        without = report({"fictional": (snap(1, {"a": dict(raw, fees=[])}),)})
-        self.assertEqual([item.outcome for item in without.qualifications], [O.QUALIFIED])
+        """CS-3 as amended (AM-9 §2): the class comes from the policy's reviewed rule, which names the
+        field path of the request fee, and never from the shape of the value."""
+        self.assertEqual(CHARGE_POSSIBLE_FIELD_PATHS, ("$.pricing.request",))
+        groups = (g("1", "6", mode="batch", tier="standard"), g("2", "6", mode="realtime", tier="standard"))
+        check = lambda fields: report({"fictional": (snap(1, {"a": row(*groups, fields=fields)}),)})
+        for value in ("0.01", {"per_call": "0.01"}):                               # a scalar and a structure
+            with self.subTest(value=value):
+                made = check({"request": value})
+                (field,) = named(made, "a").occurrences[0].state.uninterpreted
+                self.assertEqual((field.field_path, field.field_class),
+                                 ("$.pricing.request", FieldClass.CHARGE_POSSIBLE))
+                (found,) = made.qualifications
+                self.assertEqual((found.qualifier, found.outcome, found.reasons),
+                                 (Q.BATCH_SAVINGS, O.INSUFFICIENT_EVIDENCE, (SR.OTHER_CHARGES_UNRESOLVED,)))
+                self.assertEqual([(item.direction, item.assumptions, item.reasons)
+                                  for item in found.component_results],
+                                 [(ComparisonDirection.LOWER, ("other_charges_unresolved",), ()),
+                                  (ComparisonDirection.EQUAL, ("other_charges_unresolved",), ())])
+                self.assertEqual(made.deal_candidates, ())
+        for value in ("0.01", {"per_call": "0.01"}):                               # a path the rule does not name
+            with self.subTest(other=value):
+                made = check({"surcharge": value})
+                (field,) = named(made, "a").occurrences[0].state.uninterpreted
+                self.assertEqual((field.field_path, field.field_class),
+                                 ("$.pricing.surcharge", FieldClass.TERMS_POSSIBLE))
+                (found,) = made.qualifications                                     # CS-3b, not CS-3
+                self.assertEqual((found.outcome, found.reasons), (O.INSUFFICIENT_EVIDENCE, ()))
+                self.assertEqual([(item.direction, item.assumptions, item.reasons)
+                                  for item in found.component_results],
+                                 [(None, (), (ComparisonReason.TERMS_UNRESOLVED,))] * 2)
+        self.assertEqual([item.outcome for item in check({}).qualifications], [O.QUALIFIED])
 
     def test_cs13_the_savings_record_holds_no_wording(self):
         """CS-13: "wording limited to dominance" is a Phase B requirement. Gate 1b emits no wording: a
@@ -584,6 +667,72 @@ class FreeThroughTheReportTests(unittest.TestCase):
         self.assertEqual((limit.metric, limit.limit, limit.period),
                          ("requests", known(Decimal("1000")), known("day")))
 
+    def test_fd10_pr9_cheaper_inference_v1_zero_rates_through_the_report(self):
+        """FD-10 and PR-9 in the report that production code makes from stored Cheaper Inference v1 rows:
+        zero base rates are FREE, POSSIBLE and PARTIAL_ZERO_RATE_ONLY under the accepted scope code, and
+        a row with ``available_until: null`` keeps that assessment while it is not discoverable now."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        connection = storage.open_database(os.path.join(directory.name, "a.sqlite"))
+        self.addCleanup(connection.close)
+        models = [dict(id="paid", model_type="text", input_per_million="1", output_per_million="2",
+                       discount_percent="0"),
+                  dict(id="free", model_type="text", input_per_million="0", output_per_million="0",
+                       discount_percent="0"),
+                  dict(id="half", model_type="text", input_per_million="0", output_per_million="2",
+                       discount_percent="0"),
+                  dict(id="open", model_type="text", input_per_million="0", output_per_million="0",
+                       discount_percent="0", available_until=None)]
+        source = SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA))
+        parsed = legacy.parse_catalog(json.dumps({"models": models}), observed_at=T0, source=source)
+        self.assertEqual((parsed.accepted, len(parsed.observations)), (True, 4))
+        storage.write_snapshot(connection, provider=legacy.STREAM_ID, started_at=T0, completed_at=T0, source=source,
+                               observations=parsed.observations)
+        made = read_offers(connection, providers=(legacy.STREAM_ID,), now=T0 + HOUR)
+        self.assertEqual(made.manifest, POLICY_MANIFEST)
+        ids = {offer.offer_key.exact_provider_catalog_id: offer.offer_id for offer in made.offers}
+        self.assertEqual(sorted(ids), ["free", "half", "open", "paid"])
+        about = lambda records, name: [item for item in records if item.offer_id == ids[name]]
+        for name in ("paid", "half"):                                              # one zero rate is not FREE
+            self.assertEqual(([item.kind for item in about(made.classifications, name)],
+                              about(made.free_assessments, name), about(made.free_discoveries, name)),
+                             ([K.NORMAL_LIST], [], []))
+        scope = BillingScope("ci_v1_advertised_base_token_rates", None, False)
+        self.assertEqual(scope, BillingScope(ci_v1.PARTIAL_RATE_SCOPE_CODE, ci_v1.BILLING_SCOPE_ROOT,
+                                             ci_v1.BILLING_SCOPE_COMPLETE))
+        for name in ("free", "open"):
+            with self.subTest(row=name):
+                self.assertEqual([(item.kind, item.occurrence_index, item.group_index)
+                                  for item in about(made.classifications, name)],
+                                 [(K.NORMAL_LIST, 0, 0), (K.FREE, 0, 0)])
+                (found,) = about(made.free_assessments, name)                      # the assessment is kept
+                self.assertEqual((found.occurrence_index, found.group_index, found.assurance, found.asserted_scope),
+                                 (0, 0, FreeAssurance.POSSIBLE, scope))
+                self.assertEqual([item.code for item in found.warnings],
+                                 [FreeWarningCode.ADDITIONAL_CHARGES_UNRESOLVED, FreeWarningCode.USAGE_LIMIT_UNKNOWN,
+                                  FreeWarningCode.PARTIAL_ZERO_RATE_ONLY])
+                (partial,) = [item for item in found.warnings
+                              if item.code is FreeWarningCode.PARTIAL_ZERO_RATE_ONLY]
+                self.assertEqual((partial.scope_code, partial.dimensions, partial.cap),
+                                 ("ci_v1_advertised_base_token_rates", (IN, OUT), FreeAssurance.POSSIBLE))
+                (free_kind,) = [item for item in about(made.classifications, name) if item.kind is K.FREE]
+                self.assertEqual(free_kind.justification, found.justification)
+        (current,), (withheld,) = about(made.free_discoveries, "free"), about(made.free_discoveries, "open")
+        self.assertEqual((current.applicability_at_now, current.current_discoverable),
+                         (ApplicabilityState.NO_DECLARED_RESTRICTION, True))
+        self.assertEqual((withheld.applicability_at_now, withheld.current_discoverable),       # PR-9
+                         (ApplicabilityState.RESTRICTION_UNRESOLVED, False))
+        (state,) = [offer.occurrences[0].state for offer in made.offers if offer.offer_id == ids["open"]]
+        self.assertEqual(state.price_groups[0].applicability.time_restriction, TimeRestriction.unresolved(
+            "$.available_until", "available_until_null_semantics_unestablished"))
+        self.assertIn("$.price_groups[0].applicability.time_restriction",
+                      about(made.free_assessments, "open")[0].unresolved)
+        (evaluation,) = about(made.evaluations, "open")
+        self.assertEqual((evaluation.status.current, evaluation.status.all_reasons, evaluation.group_states),
+                         (False, (NotCurrentReason.RESTRICTION_UNRESOLVED,),
+                          (ApplicabilityState.RESTRICTION_UNRESOLVED,)))
+        self.assertEqual(made.deal_candidates, ())                                 # POSSIBLE is never a deal
+
     def test_fd20_cheaper_inference_v2_has_no_free_assessment(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -629,12 +778,16 @@ class RecordedRowsTests(unittest.TestCase):
 
     def test_gb1_no_curated_loader_rules_file_or_schedule_engine(self):
         """GB-1, beyond the two type names the boundary test forbids: the offers package holds Python
-        modules only, defines nothing named for a curated loader, an equivalence rule or a schedule
-        engine, and never reads a file or runs text as code."""
-        files = sorted(path for path in OFFERS.rglob("*") if path.is_file() and "__pycache__" not in path.parts
-                       and not path.name.startswith("."))
+        modules only, hidden files included, defines nothing named for a curated loader, an equivalence
+        rule or a schedule engine, and never reads a file or runs text as code. The only names passed
+        over are ``__pycache__`` folders and ``.DS_Store``, which macOS writes by itself; the boundary
+        tests named beside this one allow no import that could read either."""
+        files = sorted(path for path in OFFERS.rglob("*") if not path.is_dir() and "__pycache__" not in path.parts
+                       and path.name != ".DS_Store")
         self.assertGreaterEqual(len(files), 18)
-        self.assertEqual([path.name for path in files if path.suffix != ".py"], [])
+        self.assertEqual([path.relative_to(OFFERS).as_posix() for path in files
+                          if path.suffix != ".py" or path.is_symlink() or not path.is_file()
+                          or any(part.startswith(".") for part in path.relative_to(OFFERS).parts)], [])
         forbidden = re.compile(r"curat|equivalen|loader|engine|rrule|cron|recurrence|schedule", re.IGNORECASE)
         for path in files:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -763,6 +916,7 @@ MATRIX = {
     "FD-10": (
         "free.ChargeWarningTests.test_fd10_an_incomplete_scope_is_partial_zero_rate_only",
         "free.ProductionPolicyTests.test_pr8_cheaper_inference_v1",
+        "acceptance.FreeThroughTheReportTests.test_fd10_pr9_cheaper_inference_v1_zero_rates_through_the_report",
     ),
     "FD-11": (
         "free.DiscoveryTests.test_fd11_temporary_free_at_the_end_instant",
@@ -806,6 +960,8 @@ MATRIX = {
     ),
     "GB-1": (
         "boundaries.OffersBoundaryTests.test_no_clock_random_float_or_forbidden_names",
+        "boundaries.OffersBoundaryTests.test_only_planned_modules_exist",
+        "boundaries.OffersBoundaryTests.test_imports_are_stdlib_offers_or_listed_names",
         "acceptance.RecordedRowsTests.test_gb1_no_curated_loader_rules_file_or_schedule_engine",
     ),
     "GB-2": (
@@ -920,6 +1076,8 @@ MATRIX = {
     ),
     "OI-8": (
         "classify.UnresolvedProgramTests.test_oi8_an_unestablished_program_is_reported_and_never_splits_the_offer",
+        "classify.ClassificationTests.test_promotion_needs_an_established_promotion_reference",
+        "compare.SavingsQualificationTests.test_discount_and_promotion_savings",
         "acceptance.IdentityThroughTheReducerTests.test_oi8_an_unestablished_program_merges_no_price",
     ),
     "OI-9": (
@@ -978,6 +1136,7 @@ MATRIX = {
         "canonical.TagTests.test_distinguished_pairs",
         "identity.ContentDigestTests.test_zero_string_vs_zero_number_in_uninterpreted_value",
         "identity.ContentDigestTests.test_golden",
+        "acceptance.IdentityThroughTheReducerTests.test_pf8_a_number_and_its_text_are_different_content",
     ),
     "PF-9": (
         "input_digest.InputDigestSensitivityTests.test_pf8_to_pf11_types_are_preserved",
@@ -1047,6 +1206,7 @@ MATRIX = {
         "ci_v1.PolicyRowTests.test_pr9_pr10_available_until",
         "ci_v1.HistoryTests.test_pr9_an_unresolved_available_until_is_not_current",
         "free.ProductionPolicyTests.test_pr8_cheaper_inference_v1",
+        "acceptance.FreeThroughTheReportTests.test_fd10_pr9_cheaper_inference_v1_zero_rates_through_the_report",
     ),
     "PR-10": (
         "ci_v1.PolicyRowTests.test_pr9_pr10_available_until",
@@ -1228,7 +1388,7 @@ class TraceabilityTests(unittest.TestCase):
         mine = {test for test in self.sources if test.startswith("acceptance.")
                 and ".TraceabilityTests." not in test}
         self.assertEqual(named_here, mine)
-        self.assertEqual(len(mine), 23)
+        self.assertEqual(len(mine), 25)
 
 
 if __name__ == "__main__":
