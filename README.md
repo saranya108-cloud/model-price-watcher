@@ -124,6 +124,65 @@ Standard catalog.” A changed basis means “Price basis changed; no comparable
 decrease calculated.” Public source metadata declares interpretation and does
 not authenticate supplied offline JSON or establish upstream freshness.
 
+### Offers layer (Gate 1b)
+
+`model_price_watcher.offers` interprets the stored history as offers. It is a
+read-only library layer: it adds no command, makes no request, changes no
+schema and writes nothing to the database.
+`offers.interpret.read_offers(connection, providers=..., now=...)` reads each
+named provider's successful snapshots in one read transaction and returns an
+`InterpretationReport`. The caller supplies `now`; the layer reads no clock.
+
+What is interpreted:
+
+- **OpenRouter** (`openrouter-models-v1`): each stored row is first re-derived
+  from its retained raw record. A consistent row becomes one offer with input
+  and output token list rates in USD per million tokens. Every other pricing
+  key is retained without conversion or meaning, and is treated as something
+  that may affect the price.
+- **Cheaper Inference v1** (historical): a row with an advertised quote becomes
+  one offer with its advertised base token rates. A row without a quote is
+  evidence only.
+- **Cheaper Inference v2**: evidence only. No offer, no price and no FREE
+  assessment is produced.
+
+The report holds each offer's history as occurrences (a new occurrence begins
+when the commercial content changes), its status and freshness at `now`,
+factual classifications, observed price changes, FREE assessments, deal
+candidates, and digests of the input, the policy manifest and the results.
+Every derived fact refers to the stored rows it rests on.
+
+**FREE.** An offer is assessed as FREE when its input and output token rates
+are both known and zero. Each assessment carries an assurance level
+(`verified`, `qualified` or `possible`) and structured warnings:
+
+- An OpenRouter row with zero rates and no other pricing key is `verified`,
+  and always carries `usage_limit_unknown`, because the catalog states no
+  usage limit. `verified` describes the catalog pricing record; it is not
+  evidence of a completed free request.
+- An OpenRouter row with zero rates and any other pricing key is `possible`,
+  with `additional_charges_unresolved`.
+- A Cheaper Inference v1 row with zero rates is `possible`, with
+  `partial_zero_rate_only`: only the advertised base token rates are known.
+
+**Deal candidates.** An offer is a deal candidate when it is FREE at
+`verified` or `qualified` assurance, or when a price decrease into its latest
+state was observed. A `possible` FREE offer is not a deal candidate. A deal
+candidate is a factual record; it holds no wording, percentage or
+recommendation.
+
+What this layer does not claim:
+
+- It compares no two offers. There is no cross-provider comparison, no model
+  matching across sellers and no "cheapest" result.
+- Discount, promotion, batch, service-tier and time-window classifications and
+  their savings checks exist in the layer, but the current provider policies
+  state only list rates, so the report contains none of them for stored data.
+- It does not guarantee final charges, availability or free execution, and it
+  does not choose, rank, recommend or route models.
+- The `/price`, `/free`, `/deals` and other commands above remain planned. No
+  command-line interface or Hermes plugin is delivered by this layer.
+
 ### Database compatibility
 
 New empty databases initialize at schema version 2. Version-1 databases require
