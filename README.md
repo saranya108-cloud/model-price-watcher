@@ -166,24 +166,13 @@ are both known and zero. Each assessment carries an assurance level
   `partial_zero_rate_only` (only the advertised base token rates are known),
   `additional_charges_unresolved` and `usage_limit_unknown`.
 
-**Deal candidates.** Only an offer that is current at `now` can be a deal
-candidate. It is one when its latest state has at least one of:
-
-- a FREE assessment at `verified` or `qualified` assurance that is
-  discoverable at `now`;
-- a qualified saving, with or without conditions;
-- an observed price decrease into that state, in a price group that applies
-  at `now`, where at least one rate fell and none rose or is unknown, nothing
-  in the offer's content other than its rates changed at the same time, and,
-  for Cheaper Inference v1, the decrease has not since been cleared.
-
-A decrease remains a reason for as long as that state stays the latest one.
-An unchanged re-observation keeps it, however long ago the decrease was
-observed; any later change of the offer's content ends it.
-
-`possible` assurance contributes no FREE reason, but a `possible` FREE offer
-can still be a deal candidate through an observed decrease. A deal candidate
-is a factual record; it holds no wording, percentage or recommendation.
+**Deal candidates.** The report can mark an offer as a deal candidate for
+three kinds of reason: a FREE assessment at `verified` or `qualified`
+assurance, a qualified saving, or an observed price decrease. Each applies
+only under further conditions, and only to an offer that is current at `now`;
+the exact rule is `deal_candidate` in `offers/changes.py`. `possible`
+assurance contributes no FREE reason. A deal candidate is a factual record;
+it holds no wording, percentage or recommendation.
 
 What this layer does not claim:
 
