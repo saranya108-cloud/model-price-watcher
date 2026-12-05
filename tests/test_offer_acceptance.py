@@ -24,9 +24,20 @@ unresolved on the occurrence every claim about that offer rests on, and no claim
 on the program itself (no PROMOTION classification, no PROMOTION_SAVINGS). A saving that the stated
 prices show by themselves is still reported; showing the unresolved program beside it is Phase B's.
 
-PF-8 through interpretation: both production feeds refuse a number where they expect text, so the
-pair 0 and "0" can reach a content digest only through the fictional policy, which keeps the value
-as it was read.
+PF-8 through interpretation. A value that a policy keeps as it was read carries the pair 0 and "0"
+to different input and content digests. Three paths are proven, each by its own test: a pricing
+field of the fictional policy; an extra pricing field of OpenRouter; and, under Cheaper Inference v1,
+a key inside ``above_threshold`` that the parser does not list, which reaches the content through
+the conditions key. A price that a policy reads as an amount is the same price however it is
+written: OpenRouter's ``prompt`` and ``completion`` take a number or its text, so there the pair
+changes the input digest and leaves the content digest equal (reading ruled by the Human Chair on
+December 5, 2026). The paths were found on December 5, 2026 by trying the pair, through the parser,
+storage and ``read_offers``, on every field the two production parsers list, on a field neither
+lists, and inside the containers they read: OpenRouter's ``pricing``, and for Cheaper Inference
+``above_threshold``, ``media_prices``, ``reference_media_prices``, ``aliases`` and, under v2, which
+yields no offer, ``default_pricing_scope`` and ``pricing_scopes``. Everywhere else one of the pair
+is refused, or no offer is made, or only the input digest differs. This paragraph claims no path
+beyond those tried.
 
 PF-6 (transport whitespace): storage keeps each row as parsed values, never as the text that was
 received, so whitespace in transport cannot reach any digest. There is nothing to compare; the test
@@ -378,6 +389,97 @@ class IdentityThroughTheReducerTests(unittest.TestCase):
                           (right.content_digest, CloseReason.OPEN, 2, 3)])
         (same,) = report({"fictional": (snap(1, written), snap(2, written))}).offers
         self.assertEqual([item.content_digest for item in same.occurrences], [right.content_digest])
+
+    def stored(self, provider, parse, source, *catalogs):
+        """The report that production code makes from ``catalogs``, each parsed by the provider's
+        accepted parser and written as one snapshot, an hour apart from T0."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        connection = storage.open_database(os.path.join(directory.name, "a.sqlite"))
+        self.addCleanup(connection.close)
+        at = T0
+        for index, catalog in enumerate(catalogs):
+            at = T0 + index * HOUR
+            parsed = parse(json.dumps(catalog), observed_at=at, source=source)
+            self.assertTrue(parsed.accepted, parsed.diagnostics)
+            storage.write_snapshot(connection, provider=provider, started_at=at, completed_at=at, source=source,
+                                   observations=parsed.observations)
+        made = read_offers(connection, providers=(provider,), now=at)
+        self.assertEqual(made.manifest, POLICY_MANIFEST)
+        return made
+
+    def assert_kept_as_read(self, number, written, both, repeated, name):
+        """``number`` and ``written`` are reports of one snapshot each, alike but for 0 and "0" in a value
+        the policy keeps; ``both`` holds the two as successive snapshots and ``repeated`` the second
+        one twice. Returns the two states of the offer with catalog id ``name``."""
+        self.assertNotEqual(number.input_digest, written.input_digest)
+        (left,), (right,) = (named(made, name, made.offers[0].offer_key.seller_id).occurrences
+                             for made in (number, written))
+        self.assertEqual(left.offer_id, right.offer_id)
+        self.assertNotEqual(left.content_digest, right.content_digest)
+        changed = named(both, name, both.offers[0].offer_key.seller_id)
+        self.assertEqual([(item.content_digest, item.close_reason, item.first_snapshot_id, item.last_snapshot_id)
+                          for item in changed.occurrences],
+                         [(left.content_digest, CloseReason.CONTENT_CHANGED, 1, 1),
+                          (right.content_digest, CloseReason.OPEN, 2, 2)])
+        same = named(repeated, name, repeated.offers[0].offer_key.seller_id)
+        self.assertEqual([(item.content_digest, item.first_snapshot_id, item.last_snapshot_id)
+                          for item in same.occurrences], [(right.content_digest, 1, 2)])
+        return left.state, right.state
+
+    def test_pf8_openrouter_keeps_an_extra_pricing_field_as_read(self):
+        """PF-8 on a production path, through the OpenRouter parser, storage and ``read_offers``: 0 and
+        "0" in a pricing field the policy does not interpret give different input and content digests,
+        and the reducer sees a change. In a price the policy reads as an amount the pair changes the
+        input digest only: it is the same price (reading of December 5, 2026)."""
+        def catalog(surcharge="0", prompt="0"):
+            return {"data": [{"id": "kept", "pricing": {"prompt": "0.000001", "completion": "0.000002",
+                                                        "surcharge": surcharge}},
+                             {"id": "read", "pricing": {"prompt": prompt, "completion": "0"}}]}
+        source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL,
+                                {"acquisition_contract": "openrouter-models-v1", "total_count": 2})
+        made = lambda *catalogs: self.stored("openrouter", openrouter_parser.parse_catalog, source, *catalogs)
+        self.assertNotEqual(catalog(surcharge=0), catalog())
+        left, right = self.assert_kept_as_read(
+            made(catalog(surcharge=0)), made(catalog()), made(catalog(surcharge=0), catalog()),
+            made(catalog(), catalog()), "kept")
+        self.assertEqual([[(field.field_path, field.field_class) for field in state.uninterpreted]
+                          for state in (left, right)], [[('$.pricing["surcharge"]', FieldClass.TERMS_POSSIBLE)]] * 2)
+        self.assertNotEqual(left.uninterpreted, right.uninterpreted)
+        self.assertEqual(left.price_groups, right.price_groups)                    # nothing else differs
+
+        self.assertNotEqual(catalog(prompt=0), catalog())                          # a price read as an amount
+        number, written, both = made(catalog(prompt=0)), made(catalog()), made(catalog(prompt=0), catalog())
+        self.assertNotEqual(number.input_digest, written.input_digest)
+        (one,), (other,) = (named(item, "read", "openrouter").occurrences for item in (number, written))
+        self.assertEqual(one.content_digest, other.content_digest)
+        self.assertEqual([component.amount for component in one.state.price_groups[0].components],
+                         [known(Decimal(0))] * 2)
+        self.assertEqual([(item.content_digest, item.close_reason, item.first_snapshot_id, item.last_snapshot_id)
+                          for item in named(both, "read", "openrouter").occurrences],
+                         [(one.content_digest, CloseReason.OPEN, 1, 2)])
+
+    def test_pf8_cheaper_inference_v1_keeps_an_unlisted_threshold_key_as_read(self):
+        """PF-8 on the other production path, through the Cheaper Inference v1 parser, storage and
+        ``read_offers``: 0 and "0" under a key of ``above_threshold`` that the parser does not list
+        reach the offer's conditions key, so the input and content digests differ and the reducer sees
+        a change."""
+        def catalog(value):
+            return {"models": [dict(id="kept", model_type="text", input_per_million="1", output_per_million="2",
+                                    discount_percent="0", input_token_price_threshold=1000,
+                                    above_threshold={"unlisted": value})]}
+        source = SourceMetadata(legacy.SOURCE_URL, dict(legacy.V1_SOURCE_METADATA))
+        made = lambda *catalogs: self.stored(legacy.STREAM_ID, legacy.parse_catalog, source, *catalogs)
+        self.assertNotIn("unlisted", legacy._ABOVE_STRINGS)
+        left, right = self.assert_kept_as_read(
+            made(catalog(0)), made(catalog("0")), made(catalog(0), catalog("0")),
+            made(catalog("0"), catalog("0")), "kept")
+        keys = [{item.name: item.value for item in state.conditions}["conditions_key"] for state in (left, right)]
+        self.assertTrue(all(key.is_known for key in keys))
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertEqual((left.price_groups, left.uninterpreted), (right.price_groups, right.uninterpreted))
+        others = [[item for item in state.conditions if item.name != "conditions_key"] for state in (left, right)]
+        self.assertEqual(others[0], others[1])
 
     def test_oi8_an_unestablished_program_merges_no_price(self):
         """OI-8 as the module docstring reads it. Two programs of unsettled meaning beside a list price
@@ -1137,6 +1239,9 @@ MATRIX = {
         "identity.ContentDigestTests.test_zero_string_vs_zero_number_in_uninterpreted_value",
         "identity.ContentDigestTests.test_golden",
         "acceptance.IdentityThroughTheReducerTests.test_pf8_a_number_and_its_text_are_different_content",
+        "acceptance.IdentityThroughTheReducerTests.test_pf8_openrouter_keeps_an_extra_pricing_field_as_read",
+        "acceptance.IdentityThroughTheReducerTests."
+        "test_pf8_cheaper_inference_v1_keeps_an_unlisted_threshold_key_as_read",
     ),
     "PF-9": (
         "input_digest.InputDigestSensitivityTests.test_pf8_to_pf11_types_are_preserved",
@@ -1388,7 +1493,7 @@ class TraceabilityTests(unittest.TestCase):
         mine = {test for test in self.sources if test.startswith("acceptance.")
                 and ".TraceabilityTests." not in test}
         self.assertEqual(named_here, mine)
-        self.assertEqual(len(mine), 25)
+        self.assertEqual(len(mine), 27)
 
 
 if __name__ == "__main__":
