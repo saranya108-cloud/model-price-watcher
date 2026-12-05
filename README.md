@@ -161,20 +161,36 @@ are both known and zero. Each assessment carries an assurance level
   usage limit. `verified` describes the catalog pricing record; it is not
   evidence of a completed free request.
 - An OpenRouter row with zero rates and any other pricing key is `possible`,
-  with `additional_charges_unresolved`.
+  with `additional_charges_unresolved` and `usage_limit_unknown`.
 - A Cheaper Inference v1 row with zero rates is `possible`, with
-  `partial_zero_rate_only`: only the advertised base token rates are known.
+  `partial_zero_rate_only` (only the advertised base token rates are known),
+  `additional_charges_unresolved` and `usage_limit_unknown`.
 
-**Deal candidates.** An offer is a deal candidate when it is FREE at
-`verified` or `qualified` assurance, or when a price decrease into its latest
-state was observed. A `possible` FREE offer is not a deal candidate. A deal
-candidate is a factual record; it holds no wording, percentage or
-recommendation.
+**Deal candidates.** Only an offer that is current at `now` can be a deal
+candidate. It is one when its latest state has at least one of:
+
+- a FREE assessment at `verified` or `qualified` assurance that is
+  discoverable at `now`;
+- a qualified saving, with or without conditions;
+- an observed price decrease into that state, in a price group that applies
+  at `now`, where at least one rate fell and none rose or is unknown, nothing
+  in the offer's content other than its rates changed at the same time, and,
+  for Cheaper Inference v1, the decrease has not since been cleared.
+
+A decrease remains a reason for as long as that state stays the latest one.
+An unchanged re-observation keeps it, however long ago the decrease was
+observed; any later change of the offer's content ends it.
+
+`possible` assurance contributes no FREE reason, but a `possible` FREE offer
+can still be a deal candidate through an observed decrease. A deal candidate
+is a factual record; it holds no wording, percentage or recommendation.
 
 What this layer does not claim:
 
-- It compares no two offers. There is no cross-provider comparison, no model
-  matching across sellers and no "cheapest" result.
+- The report compares no two offers. It holds no cross-provider comparison,
+  no model matching across sellers and no "cheapest" result. The library's
+  comparison functions accept two offers when called directly; the report
+  never calls them that way.
 - Discount, promotion, batch, service-tier and time-window classifications and
   their savings checks exist in the layer, but the current provider policies
   state only list rates, so the report contains none of them for stored data.
