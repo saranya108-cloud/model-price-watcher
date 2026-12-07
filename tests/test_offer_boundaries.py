@@ -101,18 +101,25 @@ class OffersBoundaryTests(unittest.TestCase):
                 for module in _imported_modules(tree):
                     self.assertNotIn(module.split(".")[0], {"time", "random"})
 
-    def test_nothing_outside_offers_imports_offers(self):                    # GB-3
+    def test_nothing_outside_offers_imports_offers(self):                    # GB-3, amended for Phase B
+        """No production module outside ``offers/`` imports it, but for ``api.py``, the candidate interface
+        (Human Chair ruling 94, December 7, 2026)."""
         sources = sorted(PACKAGE.glob("*.py")) + sorted((PACKAGE / "providers").glob("*.py"))
         self.assertTrue(sources)
+        importers = set()
         for path in sources:
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
-                with self.subTest(path=path.name):
-                    if isinstance(node, ast.Import):
-                        self.assertFalse([a.name for a in node.names if "offers" in a.name.split(".")])
-                    elif isinstance(node, ast.ImportFrom):
-                        self.assertNotIn("offers", (node.module or "").split("."))
-                        self.assertNotIn("offers", [alias.name for alias in node.names])
+                if isinstance(node, ast.Import):
+                    found = any("offers" in alias.name.split(".") for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    found = ("offers" in (node.module or "").split(".")
+                             or "offers" in [alias.name for alias in node.names])
+                else:
+                    continue
+                if found:
+                    importers.add(path.relative_to(PACKAGE).as_posix())
+        self.assertEqual(importers, {"api.py"})
 
     def test_temporal_reads_no_clock(self):
         tree = ast.parse((OFFERS / "temporal.py").read_text(encoding="utf-8"))
