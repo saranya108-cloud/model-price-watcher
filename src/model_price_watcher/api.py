@@ -1,4 +1,4 @@
-"""The candidate interface of Model Price Watcher (Phase B, unit B1): ``api_version`` 0.1.
+"""The candidate interface of Model Price Watcher (Phase B, units B1 and B2): ``api_version`` 0.1.
 
 This is the only supported import surface. Every function returns one envelope, a dict made only of
 JSON types, and never raises:
@@ -7,21 +7,27 @@ JSON types, and never raises:
     {"api_version": "0.1", "ok": false, "command": ..., "generated_at": ..., "error": {...}}
 
 Unit B1 holds the envelope, the error answers, the database path, ``providers``, ``provider`` and the
-three commands that have no supported source yet. A query never creates or changes a database. It is
-the one production module outside ``offers/`` that imports ``offers`` (matrix row GB-3 as amended for
-Phase B).
+three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. A query
+never creates or changes a database. It is the one production module outside ``offers/`` that imports
+``offers`` (matrix row GB-3 as amended for Phase B).
+
+Every fact about an offer comes from the report of ``offers.interpret.read_offers``. This module adds
+no pricing rule: it selects, orders and labels records that report already holds.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from model_price_watcher import storage
 from model_price_watcher.offers.interpret import read_offers
-from model_price_watcher.offers.model import FreshnessState, Presence
+from model_price_watcher.offers.model import FreshnessState, Presence, TimeRestrictionKind
+from model_price_watcher.offers.values import ValueState
 from model_price_watcher.providers.cheaper_inference import STREAM_ID as CHEAPER_INFERENCE
 
 API_VERSION = "0.1"
@@ -29,6 +35,7 @@ OPENROUTER = "openrouter"
 KNOWN_PROVIDERS = (CHEAPER_INFERENCE, OPENROUTER)          # in the order every answer lists them
 DATABASE_VARIABLE = "MPW_DB"
 REFRESH_REMEDY = "run mpw refresh"
+SUGGESTION_LIMIT = 20
 
 SUPPORTED, STALE, UNAVAILABLE, NO_SOURCE, EVIDENCE_ONLY = (
     "supported", "stale", "unavailable", "no_source", "evidence_only")
@@ -47,6 +54,11 @@ class _Refusal(Exception):
 def time_text(value: datetime) -> str:
     """UTC, ISO 8601, ending in ``Z``, with a fraction of a second only when it is not zero."""
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def amount_text(value: Decimal) -> str:
+    """A decimal in plain notation: no exponent and no trailing zeros."""
+    return "0" if value == 0 else format(value.normalize(), "f")
 
 
 def default_database() -> Path:
@@ -108,6 +120,37 @@ def _open_existing(path: Path) -> sqlite3.Connection | None:
         raise _Refusal("database_invalid", f"the database cannot be opened: {failure}") from None
 
 
+@contextmanager
+def _reading(database):
+    """The database of a query, or None when there is none, inside one read transaction. The
+    transaction is ended, with nothing written, when the connection is closed."""
+    connection = _open_existing(database_path(database))
+    try:
+        if connection is not None:
+            connection.execute("BEGIN")
+        yield connection
+    except storage.StorageError as failure:
+        raise _Refusal("database_invalid", f"the database cannot be read: {failure}") from None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _report(connection: sqlite3.Connection, snapshots: tuple, moment: datetime):
+    """The report of OpenRouter's stored history at ``moment``; ``snapshots`` is not empty."""
+    if moment < max(snapshot.completed_at for snapshot in snapshots):
+        raise _Refusal("time_before_data", "the time of the question is earlier than the latest stored snapshot",
+                       remedy="check the computer's clock")
+    return read_offers(connection, providers=(OPENROUTER,), now=moment)
+
+
+def _state(report) -> str:
+    """``stale`` when the latest snapshot has offers and none of them is fresh, else ``supported``."""
+    present = [evaluation for evaluation in report.evaluations if evaluation.presence is Presence.PRESENT]
+    fresh = [evaluation for evaluation in present if evaluation.freshness.state is FreshnessState.FRESH]
+    return STALE if present and not fresh else SUPPORTED
+
+
 def _entry(connection: sqlite3.Connection | None, provider: str, moment: datetime) -> dict:
     """One provider of ``providers``: its state, last successful refresh, snapshots and offer counts."""
     snapshots = () if connection is None else storage.get_successful_snapshots(connection, provider)
@@ -115,18 +158,13 @@ def _entry(connection: sqlite3.Connection | None, provider: str, moment: datetim
              "snapshot_count": len(snapshots), "offers": None}
     if not snapshots:
         return entry
-    latest = max(snapshot.completed_at for snapshot in snapshots)
-    entry["last_successful_refresh"] = time_text(latest)
+    entry["last_successful_refresh"] = time_text(max(snapshot.completed_at for snapshot in snapshots))
     if provider != OPENROUTER:
         entry["state"] = EVIDENCE_ONLY
         return entry
-    if moment < latest:
-        raise _Refusal("time_before_data", "the time of the question is earlier than the latest stored snapshot",
-                       remedy="check the computer's clock")
-    report = read_offers(connection, providers=(OPENROUTER,), now=moment)
+    report = _report(connection, snapshots, moment)
     present = [evaluation for evaluation in report.evaluations if evaluation.presence is Presence.PRESENT]
-    fresh = [evaluation for evaluation in present if evaluation.freshness.state is FreshnessState.FRESH]
-    entry["state"] = STALE if present and not fresh else SUPPORTED
+    entry["state"] = _state(report)
     entry["offers"] = {"present": len(present),
                        "current": sum(1 for evaluation in present if evaluation.status.current)}
     return entry
@@ -134,16 +172,8 @@ def _entry(connection: sqlite3.Connection | None, provider: str, moment: datetim
 
 def _entries(database, moment: datetime, wanted: tuple[str, ...]) -> list[dict]:
     """The entries of ``wanted`` providers, read in one read transaction."""
-    connection = _open_existing(database_path(database))
-    if connection is None:
-        return [_entry(None, provider, moment) for provider in wanted]
-    try:
-        connection.execute("BEGIN")                        # ended, with nothing written, by the close below
+    with _reading(database) as connection:
         return [_entry(connection, provider, moment) for provider in wanted]
-    except storage.StorageError as failure:
-        raise _Refusal("database_invalid", f"the database cannot be read: {failure}") from None
-    finally:
-        connection.close()
 
 
 def providers(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
@@ -179,3 +209,124 @@ def promos(now: datetime | None = None) -> dict:
 def batch(now: datetime | None = None) -> dict:
     """No supported source yet."""
     return _no_source("batch", now)
+
+
+# ---------------------------------------------------------------------------
+# The offer row and ``price`` (interface spec section 6).
+
+class _View:
+    """One report of OpenRouter, with what a row needs to find by offer, occurrence and snapshot."""
+
+    def __init__(self, connection: sqlite3.Connection | None, moment: datetime):
+        snapshots = () if connection is None else storage.get_successful_snapshots(connection, OPENROUTER)
+        if not snapshots:
+            raise _Refusal("no_data", "there is no OpenRouter data yet", remedy=REFRESH_REMEDY)
+        self.report = report = _report(connection, snapshots, moment)
+        self.evaluations = {item.offer_id: item for item in report.evaluations}
+        self.policies = {item.snapshot_id: item.policy
+                         for reduction in report.reductions for item in reduction.snapshots}
+        self.assessments = {(item.offer_id, item.occurrence_index, item.group_index): item
+                            for item in report.free_assessments}
+        self.free_occurrences = {(item.offer_id, item.occurrence_index) for item in report.free_assessments}
+        entry = {"state": _state(report),
+                 "last_successful_refresh": time_text(max(snapshot.completed_at for snapshot in snapshots))}
+        if entry["state"] == STALE:
+            entry["remedy"] = REFRESH_REMEDY
+        self.coverage = {CHEAPER_INFERENCE: {"state": NO_SOURCE, "last_successful_refresh": None},
+                         OPENROUTER: entry}
+
+    def free_since(self, offer, index: int) -> datetime:
+        """The first observation of the free run that holds occurrence ``index``: the longest series of
+        consecutive occurrences, in one presence episode, each with a FREE assessment."""
+        episode, start = offer.occurrences[index].presence_episode, index
+        while (start > 0 and offer.occurrences[start - 1].presence_episode == episode
+               and (offer.offer_id, start - 1) in self.free_occurrences):
+            start -= 1
+        return offer.occurrences[start].first_observed_at
+
+
+def _known(value):
+    return value.value if value.state is ValueState.KNOWN else None
+
+
+def _price(component) -> dict:
+    amount, unit = _known(component.amount), _known(component.unit)
+    row = {"dimension": component.dimension.kind.value, "role": component.commercial_role.value,
+           "amount": None if amount is None else amount_text(amount),
+           "amount_state": component.amount.state.value,
+           "currency": _known(component.currency),
+           "unit": None if unit is None else {"kind": unit.kind, "quantity": unit.quantity}}
+    if component.dimension.other is not None:
+        row["dimension_other"] = component.dimension.other
+    return row
+
+
+def _free(view: _View, offer, index: int, group_index: int, group) -> dict | None:
+    """The FREE assessment of one price group of the latest occurrence, or None when it has none."""
+    assessment = view.assessments.get((offer.offer_id, index, group_index))
+    if assessment is None:
+        return None
+    restriction = group.applicability.time_restriction
+    end = _known(restriction.end) if restriction.kind is TimeRestrictionKind.BOUNDED else None
+    return {"assurance": assessment.assurance.value,
+            "warnings": [{"code": warning.code.value,
+                          "amount": None if warning.amount is None else amount_text(warning.amount)}
+                         for warning in assessment.warnings],
+            "unresolved": list(assessment.unresolved),
+            "free_since": time_text(view.free_since(offer, index)),
+            "stated_end": None if end is None else time_text(end)}
+
+
+def _offer_row(view: _View, offer) -> dict:
+    """The row that ``price``, ``free`` and ``deals`` share (spec section 6.1), about the offer's latest
+    occurrence. No price is shown for an offer that is not current."""
+    evaluation = view.evaluations[offer.offer_id]
+    index = len(offer.occurrences) - 1
+    occurrence = offer.occurrences[index]
+    (location,) = {ref.source_location for ref in occurrence.evidence
+                   if ref.snapshot_id == occurrence.last_snapshot_id}
+    policy, freshness = view.policies[occurrence.last_snapshot_id], evaluation.freshness
+    groups = None
+    if evaluation.status.current:
+        groups = [{"group_index": group_index,
+                   "prices": [_price(component) for component in group.components],
+                   "free": _free(view, offer, index, group_index, group)}
+                  for group_index, group in enumerate(occurrence.state.price_groups)]
+    return {"provider": OPENROUTER,
+            "offering_id": offer.offer_key.exact_provider_catalog_id,
+            "offer_id": offer.offer_id,
+            "observed_at": time_text(occurrence.last_observed_at),
+            "source": {"snapshot_id": occurrence.last_snapshot_id, "location": location},
+            "policy": {"id": policy.policy_id, "version": policy.version},
+            "freshness": None if freshness is None else {
+                "state": freshness.state.value,
+                "deadline": None if freshness.deadline is None else time_text(freshness.deadline)},
+            "status": {"current": evaluation.status.current,
+                       "reasons": [reason.value for reason in evaluation.status.all_reasons]},
+            "groups": groups,
+            "unresolved_programs": [{"reference": fact.reference, "kind": fact.kind.value}
+                                    for fact in view.report.unresolved_programs
+                                    if (fact.offer_id, fact.occurrence_index) == (offer.offer_id, index)]}
+
+
+def price(text: str, database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """The list prices of the OpenRouter offering with exactly this id, or, when there is none, the ids
+    that contain the text ("did you mean"). No price is compared and no equivalence is implied."""
+    def body(moment: datetime) -> dict:
+        if type(text) is not str or not text.strip(" "):
+            raise _Refusal("invalid_argument", "price needs the text of an offering id")
+        with _reading(database) as connection:
+            view = _View(connection, moment)
+            matches = [offer for offer in view.report.offers
+                       if offer.offer_key.exact_provider_catalog_id == text]
+            if matches:
+                (offer,) = matches
+                return {"kind": "match", "query": text, "offer": _offer_row(view, offer), "suggestions": None,
+                        "coverage": view.coverage}
+            found = sorted({offer.offer_key.exact_provider_catalog_id for offer in view.report.offers
+                            if offer.presence is Presence.PRESENT
+                            and text in offer.offer_key.exact_provider_catalog_id})
+            return {"kind": "suggestions", "query": text, "offer": None,
+                    "suggestions": {"offering_ids": found[:SUGGESTION_LIMIT], "total": len(found)},
+                    "coverage": view.coverage}
+    return _answer("price", now, body)
