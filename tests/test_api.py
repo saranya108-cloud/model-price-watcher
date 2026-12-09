@@ -1,10 +1,12 @@
-"""Phase B units B1 and B2. B1: the envelope, the error answers, the database path, ``providers``,
+"""Phase B units B1 to B3. B1: the envelope, the error answers, the database path, ``providers``,
 ``provider`` and the three commands with no supported source (interface spec sections 3, 4, 5 and 8;
-ruling 94). B2: the offer row and ``price`` (sections 4 and 6)."""
+ruling 94). B2: the offer row and ``price`` (sections 4 and 6). B3: ``free`` and the free runs that
+ended (sections 4 and 7.1)."""
 
 import ast
 import dataclasses
 import hashlib
+import itertools
 import json
 import os
 import sqlite3
@@ -37,6 +39,8 @@ UNAVAILABLE = {"state": "unavailable", "last_successful_refresh": None, "snapsho
 LOCATION = "https://openrouter.ai/api/v1/models?output_modalities=all"
 PER_MILLION = {"kind": "token", "quantity": 1000000}
 PAID, CHEAP, FREE = ("0.000002", "0.000006"), ("0.000001", "0.000006"), ("0", "0")
+EXTRA = ("0", "0", ("image", "0.01"))                      # zero rates and a further pricing key: possibly free
+UNKNOWN_LIMIT = {"code": "usage_limit_unknown", "amount": None}
 
 
 def catalog(models=(), **named):
@@ -74,15 +78,16 @@ class ApiCase(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop("MPW_DB", None)
 
-    def openrouter(self, *steps, took=timedelta(0)):
+    def openrouter(self, *steps, took=timedelta(0), miscount=0):
         """Write one OpenRouter snapshot per (hours after T0, catalog) through the accepted parser. Each is
-        observed at that time and completed ``took`` later."""
+        observed at that time, started ``took`` earlier and completed ``took`` later. ``miscount`` is added
+        to the stated total count: a snapshot whose count is wrong cannot be interpreted."""
         connection = storage.open_database(self.path)
         try:
             for hours, made in steps:
                 at = T0 + hours * HOUR
                 source = SourceMetadata(acquisition.OPENROUTER_CATALOG_URL, {
-                    "acquisition_contract": "openrouter-models-v1", "total_count": len(made["data"])})
+                    "acquisition_contract": "openrouter-models-v1", "total_count": len(made["data"]) + miscount})
                 parsed = openrouter_parser.parse_catalog(json.dumps(made), observed_at=at, source=source)
                 self.assertTrue(parsed.accepted, parsed.diagnostics)
                 storage.write_snapshot(connection, provider="openrouter", started_at=at - took,
@@ -685,6 +690,488 @@ class PriceTests(ApiCase):
                                                                "free": None}])
 
 
+class FreeTests(ApiCase):
+    def data(self, now, **named):
+        answer = api.free(self.path, now=now, **named)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["command"], "free")
+        self.assertEqual(set(answer["data"]), {"rows", "ended", "not_listed", "coverage"})
+        return answer["data"]
+
+    def ended(self, now):
+        return [{key: value for key, value in row.items() if key not in ("provider", "offer_id")}
+                for row in self.data(now)["ended"]]
+
+    def listed(self, now):
+        return [row["offering_id"] for row in self.data(now)["rows"]]
+
+    def test_the_whole_answer(self):
+        self.openrouter((0, catalog(kept=FREE, went=FREE, paid=PAID)), (2, catalog(kept=FREE, went=CHEAP, paid=PAID)))
+        answer = api.free(self.path, now=T0 + 3 * HOUR)
+        self.assertEqual(answer, {
+            "api_version": "0.1", "ok": True, "command": "free", "generated_at": "2026-11-01T15:00:00Z",
+            "data": {
+                "rows": [{
+                    "provider": "openrouter", "offering_id": "kept", "offer_id": identity("kept"),
+                    "observed_at": "2026-11-01T14:00:00Z",
+                    "source": {"snapshot_id": 2, "location": LOCATION},
+                    "policy": {"id": "mpw-offers-openrouter", "version": 1},
+                    "freshness": {"state": "fresh", "deadline": "2026-11-02T14:00:00Z"},
+                    "status": {"current": True, "reasons": []},
+                    "groups": [{"group_index": 0, "prices": rates("0", "0"),
+                                "free": {"assurance": "verified", "warnings": [UNKNOWN_LIMIT],
+                                         "unresolved": ["$.usage_limits"], "free_since": T0_TEXT,
+                                         "stated_end": None}}],
+                    "unresolved_programs": []}],
+                "ended": [{
+                    "provider": "openrouter", "offering_id": "went", "offer_id": identity("went"),
+                    "reason": "no_longer_free", "free_since": T0_TEXT,
+                    "last_free_at": T0_TEXT, "last_free_snapshot_id": 1,
+                    "ended_at": "2026-11-01T14:00:00Z", "ended_snapshot_id": 2}],
+                "not_listed": {"not_applicable_now": 0},
+                "coverage": {CI: {"state": "no_source", "last_successful_refresh": None},
+                             "openrouter": {"state": "supported", "last_successful_refresh": "2026-11-01T14:00:00Z"}}}})
+        self.assertEqual(json.loads(json.dumps(answer)), answer)
+
+    def test_every_free_offer_is_listed_at_any_assurance_with_every_warning_in_its_row(self):
+        self.openrouter((0, catalog({"z:free": FREE}, maybe=EXTRA, half=("0", "0.000002"), paid=PAID, a=FREE)))
+        data = self.data(T0)
+        self.assertEqual([row["offering_id"] for row in data["rows"]], ["a", "maybe", "z:free"])
+        blocks = {row["offering_id"]: row["groups"][0]["free"] for row in data["rows"]}
+        self.assertEqual(blocks["a"], {"assurance": "verified", "warnings": [UNKNOWN_LIMIT],
+                                       "unresolved": ["$.usage_limits"], "free_since": T0_TEXT, "stated_end": None})
+        self.assertEqual(blocks["maybe"], {
+            "assurance": "possible",
+            "warnings": [{"code": "additional_charges_unresolved", "amount": None}, UNKNOWN_LIMIT],
+            "unresolved": ["$.uninterpreted[0]", "$.usage_limits"], "free_since": T0_TEXT, "stated_end": None})
+        self.assertEqual((data["ended"], data["not_listed"]), ([], {"not_applicable_now": 0}))
+        for row in data["rows"]:
+            self.assertEqual(row, api.price(row["offering_id"], self.path, now=T0)["data"]["offer"])
+
+    def test_a_row_is_the_row_price_gives(self):
+        self.openrouter((0, catalog(m=FREE)), (5, catalog(m=EXTRA)), (9, catalog(m=EXTRA)))
+        now = T0 + 10 * HOUR
+        (row,) = self.data(now)["rows"]
+        self.assertEqual(row, api.price("m", self.path, now=now)["data"]["offer"])
+        self.assertEqual((row["observed_at"], row["source"]["snapshot_id"], row["groups"][0]["free"]["free_since"]),
+                         ("2026-11-01T21:00:00Z", 3, T0_TEXT))
+
+    def test_a_run_that_ended_says_how_and_when(self):
+        self.openrouter((0, catalog(costs=FREE, gone=FREE, lost=FREE, kept=PAID)),
+                        (1, catalog(costs=FREE, gone=FREE, lost=FREE, kept=PAID)),
+                        (2, catalog(costs=PAID, lost=FREE, kept=PAID)),                    # gone is absent
+                        (3, catalog(costs=PAID, lost=FREE, kept=PAID)))
+        self.openrouter((4, catalog(costs=PAID, lost=FREE, kept=PAID)), miscount=1)        # cannot be interpreted
+        self.assertEqual(self.ended(T0 + 5 * HOUR), [
+            {"offering_id": "costs", "reason": "no_longer_free", "free_since": T0_TEXT,
+             "last_free_at": "2026-11-01T13:00:00Z", "last_free_snapshot_id": 2,
+             "ended_at": "2026-11-01T14:00:00Z", "ended_snapshot_id": 3},
+            {"offering_id": "gone", "reason": "absent", "free_since": T0_TEXT,
+             "last_free_at": "2026-11-01T13:00:00Z", "last_free_snapshot_id": 2,
+             "ended_at": "2026-11-01T14:00:00Z", "ended_snapshot_id": 3},
+            {"offering_id": "lost", "reason": "not_readable", "free_since": T0_TEXT,
+             "last_free_at": "2026-11-01T15:00:00Z", "last_free_snapshot_id": 4,
+             "ended_at": "2026-11-01T16:00:00Z", "ended_snapshot_id": 5}])
+        self.assertEqual(self.listed(T0 + 5 * HOUR), [])
+
+    def test_an_ended_row_carries_the_offer_and_no_price(self):
+        self.openrouter((0, catalog(m=FREE)), (1, catalog(m=PAID)))
+        (row,) = self.data(T0 + HOUR)["ended"]
+        self.assertEqual(list(row), ["provider", "offering_id", "offer_id", "reason", "free_since", "last_free_at",
+                                     "last_free_snapshot_id", "ended_at", "ended_snapshot_id"])
+        self.assertEqual((row["provider"], row["offer_id"]), ("openrouter", identity("m")))
+
+    def test_free_then_absent_then_free_again_is_an_ended_run_and_a_new_one(self):
+        self.openrouter((0, catalog(m=FREE, kept=PAID)), (1, catalog(kept=PAID)), (2, catalog(kept=PAID)),
+                        (6, catalog(m=FREE, kept=PAID)))
+        now = T0 + 7 * HOUR
+        self.assertEqual(self.ended(now), [
+            {"offering_id": "m", "reason": "absent", "free_since": T0_TEXT, "last_free_at": T0_TEXT,
+             "last_free_snapshot_id": 1, "ended_at": "2026-11-01T13:00:00Z", "ended_snapshot_id": 2}])
+        (row,) = self.data(now)["rows"]
+        self.assertEqual((row["offering_id"], row["groups"][0]["free"]["free_since"]), ("m", "2026-11-01T18:00:00Z"))
+
+    def test_free_then_paid_then_absent_ended_when_it_was_first_seen_paid(self):
+        self.openrouter((0, catalog(m=FREE, kept=PAID)), (1, catalog(m=PAID, kept=PAID)),
+                        (2, catalog(m=PAID, kept=PAID)), (3, catalog(kept=PAID)))
+        self.assertEqual(self.ended(T0 + 4 * HOUR), [
+            {"offering_id": "m", "reason": "no_longer_free", "free_since": T0_TEXT, "last_free_at": T0_TEXT,
+             "last_free_snapshot_id": 1, "ended_at": "2026-11-01T13:00:00Z", "ended_snapshot_id": 2}])
+        self.assertEqual(self.listed(T0 + 4 * HOUR), [])
+
+    def test_a_run_goes_on_through_a_change_of_content_that_is_still_free(self):
+        self.openrouter((0, catalog(m=FREE)), (1, catalog(m=EXTRA)), (2, catalog(m=FREE)), (3, catalog(m=FREE)))
+        self.assertEqual((self.ended(T0 + 3 * HOUR), self.listed(T0 + 3 * HOUR)), ([], ["m"]))
+        self.openrouter((4, catalog(m=PAID)))
+        self.assertEqual(self.ended(T0 + 4 * HOUR), [
+            {"offering_id": "m", "reason": "no_longer_free", "free_since": T0_TEXT,
+             "last_free_at": "2026-11-01T15:00:00Z", "last_free_snapshot_id": 4,
+             "ended_at": "2026-11-01T16:00:00Z", "ended_snapshot_id": 5}])
+
+    def test_one_offer_can_have_more_than_one_ended_run_in_snapshot_order(self):
+        self.openrouter((0, catalog(b=FREE, a=FREE)), (1, catalog(b=PAID, a=FREE)), (2, catalog(b=FREE, a=FREE)),
+                        (3, catalog(a=FREE)), (4, catalog(b=FREE, a=PAID)), (5, catalog(b=CHEAP, a=PAID)))
+        self.assertEqual([(row["offering_id"], row["reason"], row["free_since"][11:13], row["last_free_snapshot_id"],
+                           row["ended_snapshot_id"]) for row in self.ended(T0 + 5 * HOUR)],
+                         [("a", "no_longer_free", "12", 4, 5), ("b", "no_longer_free", "12", 1, 2),
+                          ("b", "absent", "14", 3, 4), ("b", "no_longer_free", "16", 5, 6)])
+        self.assertEqual(self.listed(T0 + 5 * HOUR), [])
+
+    def test_the_ended_runs_of_one_offer_are_ordered_by_snapshot_id_as_the_spec_says(self):
+        for hours, made in ((15, catalog(m=PAID)), (10, catalog(m=FREE)), (5, catalog(m=PAID)), (0, catalog(m=FREE))):
+            self.openrouter((hours, made))                       # stored latest first: ids run against time
+        self.assertEqual([(row["ended_snapshot_id"], row["ended_at"], row["last_free_snapshot_id"])
+                          for row in self.ended(T0 + 15 * HOUR)],
+                         [(1, "2026-11-02T03:00:00Z", 2), (3, "2026-11-01T17:00:00Z", 4)])
+
+    def test_a_snapshot_that_cannot_be_interpreted_ends_every_run_at_that_snapshot(self):
+        self.openrouter((0, catalog(m=FREE, n=EXTRA, kept=PAID)))
+        self.openrouter((3, catalog(m=FREE, n=EXTRA, kept=PAID)), miscount=2)
+        data = self.data(T0 + 4 * HOUR)
+        self.assertEqual([(row["offering_id"], row["reason"], row["last_free_snapshot_id"], row["ended_at"],
+                           row["ended_snapshot_id"]) for row in data["ended"]],
+                         [("m", "not_readable", 1, "2026-11-01T15:00:00Z", 2),
+                          ("n", "not_readable", 1, "2026-11-01T15:00:00Z", 2)])
+        self.assertEqual((data["rows"], data["coverage"]["openrouter"]),
+                         ([], {"state": "supported", "last_successful_refresh": "2026-11-01T15:00:00Z"}))
+        self.openrouter((5, catalog(m=FREE, n=PAID, kept=PAID)))                 # read again: m starts a new run
+        data = self.data(T0 + 6 * HOUR)
+        self.assertEqual([row["offering_id"] for row in data["ended"]], ["m", "n"])
+        self.assertEqual([(row["offering_id"], row["groups"][0]["free"]["free_since"]) for row in data["rows"]],
+                         [("m", "2026-11-01T17:00:00Z")])
+
+    def test_a_stored_row_that_cannot_be_interpreted_ends_the_run_of_its_own_offer(self):
+        self.openrouter((0, catalog(m=FREE, other=FREE)), (1, catalog(m=FREE, other=FREE)),
+                        (2, catalog(m=FREE, other=FREE)))
+        connection = sqlite3.connect(self.path)
+        connection.execute("UPDATE observations SET input_per_million = '5e-1' "
+                           "WHERE snapshot_id = 2 AND offering_id = 'm'")           # no longer what the source says
+        connection.commit()
+        connection.close()
+        self.assertEqual(self.ended(T0 + 2 * HOUR), [
+            {"offering_id": "m", "reason": "not_readable", "free_since": T0_TEXT, "last_free_at": T0_TEXT,
+             "last_free_snapshot_id": 1, "ended_at": "2026-11-01T13:00:00Z", "ended_snapshot_id": 2}])
+        self.assertEqual([(row["offering_id"], row["groups"][0]["free"]["free_since"])
+                          for row in self.data(T0 + 2 * HOUR)["rows"]],
+                         [("m", "2026-11-01T14:00:00Z"), ("other", T0_TEXT)])
+
+    def test_a_reset_of_time_order_does_not_end_a_run_that_is_still_free(self):
+        self.openrouter((0, catalog(still=FREE, costs=FREE)))
+        self.openrouter((2, catalog(still=FREE, costs=PAID)), took=3 * HOUR)       # started before the first ended
+        now = T0 + 5 * HOUR
+        self.assertEqual(self.ended(now), [
+            {"offering_id": "costs", "reason": "no_longer_free", "free_since": T0_TEXT, "last_free_at": T0_TEXT,
+             "last_free_snapshot_id": 1, "ended_at": "2026-11-01T14:00:00Z", "ended_snapshot_id": 2}])
+        (row,) = self.data(now)["rows"]
+        self.assertEqual((row["offering_id"], row["groups"][0]["free"]["free_since"]), ("still", T0_TEXT))
+        connection = storage.open_database(self.path)
+        try:
+            report = api.read_offers(connection, providers=("openrouter",), now=now)
+        finally:
+            connection.close()
+        self.assertEqual({offer.offer_key.exact_provider_catalog_id: [item.close_reason.value
+                                                                      for item in offer.occurrences]
+                          for offer in report.offers},
+                         {"still": ["time_order_reset", "open"], "costs": ["time_order_reset", "open"]})
+
+    def test_an_absence_ends_at_the_completion_of_the_first_snapshot_without_the_offer(self):
+        self.openrouter((0, catalog(m=FREE, kept=PAID)))
+        self.openrouter((10, catalog(kept=PAID)), took=2 * HOUR)                    # observed 22:00, completed 00:00
+        self.openrouter((20, catalog(kept=PAID)))
+        self.assertEqual(self.ended(T0 + 20 * HOUR), [
+            {"offering_id": "m", "reason": "absent", "free_since": T0_TEXT, "last_free_at": T0_TEXT,
+             "last_free_snapshot_id": 1, "ended_at": "2026-11-02T00:00:00Z", "ended_snapshot_id": 2}])
+
+    def test_an_ended_run_is_listed_for_thirty_days(self):
+        self.openrouter((0, catalog(costs=FREE, gone=FREE, kept=PAID)), (1, catalog(costs=PAID, kept=PAID)),
+                        (30 * 24 - 2, catalog(costs=PAID, kept=PAID)))
+        ended_at = T0 + HOUR
+        for now, expected in ((ended_at + 30 * DAY - timedelta(minutes=1), ["costs", "gone"]),
+                              (ended_at + 30 * DAY - timedelta(microseconds=1), ["costs", "gone"]),
+                              (ended_at + 30 * DAY, []),
+                              (ended_at + 30 * DAY + HOUR, [])):
+            with self.subTest(now=now):
+                data = self.data(now)
+                self.assertEqual([row["offering_id"] for row in data["ended"]], expected)
+                self.assertEqual(data["coverage"]["openrouter"]["state"], "supported")
+
+    def test_each_run_is_dated_by_its_own_end(self):
+        self.openrouter((0, catalog(old=FREE, new=FREE, kept=PAID)), (1, catalog(new=FREE, kept=PAID)),
+                        (30 * 24, catalog(kept=PAID)))
+        self.assertEqual([(row["offering_id"], row["ended_snapshot_id"]) for row in self.ended(T0 + 30 * DAY)],
+                         [("new", 3), ("old", 2)])
+        self.assertEqual([(row["offering_id"], row["ended_snapshot_id"])
+                          for row in self.ended(T0 + 30 * DAY + HOUR)], [("new", 3)])
+
+    def test_stale_data_gives_empty_lists_and_says_so(self):
+        self.openrouter((0, catalog(m=FREE, went=FREE, kept=PAID)), (1, catalog(m=FREE, kept=PAID)))
+        fresh = self.data(T0 + HOUR + DAY - timedelta(microseconds=1))
+        self.assertEqual(([row["offering_id"] for row in fresh["rows"]],
+                          [row["offering_id"] for row in fresh["ended"]], fresh["coverage"]["openrouter"]),
+                         (["m"], ["went"], {"state": "supported", "last_successful_refresh": "2026-11-01T13:00:00Z"}))
+        for now in (T0 + HOUR + DAY, T0 + 9 * DAY):
+            with self.subTest(now=now):
+                self.assertEqual(self.data(now), {
+                    "rows": [], "ended": [], "not_listed": {"not_applicable_now": 0},
+                    "coverage": {CI: {"state": "no_source", "last_successful_refresh": None},
+                                 "openrouter": {"state": "stale", "last_successful_refresh": "2026-11-01T13:00:00Z",
+                                                "remedy": "run mpw refresh"}}})
+
+    def test_no_free_offer_is_an_answer_with_empty_lists(self):
+        self.openrouter((0, catalog(m=PAID, half=("0", "0.000002"))))
+        data = self.data(T0)
+        self.assertEqual((data["rows"], data["ended"], data["not_listed"]), ([], [], {"not_applicable_now": 0}))
+
+    def test_no_data_is_one_answer_and_creates_nothing(self):
+        expected = {"code": "no_data", "message": "there is no OpenRouter data yet", "retryable": False,
+                    "remedy": "run mpw refresh"}
+        self.assertEqual(api.free(self.path, now=T0)["error"], expected)                 # no file
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.path.write_bytes(b"")
+        self.assertEqual(api.free(self.path, now=T0)["error"], expected)                 # never initialized
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.path.unlink()
+        storage.open_database(self.path).close()
+        self.assertEqual(api.free(self.path, now=T0)["error"], expected)                 # no snapshot
+        self.cheaper_inference(0)
+        answer = api.free(self.path, now=T0)                                             # no OpenRouter snapshot
+        self.assertEqual((answer["error"], set(answer), answer["command"]), (expected, ENVELOPE_ERROR, "free"))
+
+    def test_the_other_refusals(self):
+        self.openrouter((5, catalog(m=FREE)))
+        self.assertEqual(api.free(self.path, now=T0)["error"]["code"], "time_before_data")
+        self.assertEqual(api.free(self.path, now="today")["error"]["code"], "invalid_argument")
+        with mock.patch.object(api, "read_offers", side_effect=RuntimeError("secret detail")):
+            self.assertEqual(api.free(self.path, now=T0 + 5 * HOUR)["error"],
+                             {"code": "internal_error", "message": "unexpected RuntimeError", "retryable": False})
+        connection = storage.open_database(self.path)
+        connection.execute("UPDATE snapshots SET completed_at = 'not a time'")
+        connection.close()
+        self.assertEqual(api.free(self.path, now=T0 + 5 * HOUR)["error"]["code"], "database_invalid")
+        self.path.write_bytes(b"this is not a database, " * 64)
+        self.assertEqual(api.free(self.path, now=T0)["error"]["code"], "database_invalid")
+
+    def test_the_database_comes_from_the_argument_then_the_variable(self):
+        self.openrouter((0, catalog(m=FREE)))
+        os.environ["MPW_DB"] = str(self.path)
+        self.assertEqual([row["offering_id"] for row in api.free(now=T0)["data"]["rows"]], ["m"])
+        self.assertEqual(api.free(self.directory / "other", now=T0)["error"]["code"], "no_data")
+
+    def test_free_reads_openrouter_alone_in_one_read_transaction_and_changes_nothing(self):
+        self.openrouter((0, catalog(m=FREE, went=FREE)), (1, catalog(m=FREE)))
+        self.cheaper_inference(0)
+        before, names = digest(self.path), sorted(item.name for item in self.directory.iterdir())
+        seen, reading, opened, opening = [], api.read_offers, [], storage.open_database
+        listing, listed = storage.get_successful_snapshots, []
+
+        def recording(connection, **named):
+            seen.append((connection.in_transaction, named["providers"]))
+            return reading(connection, **named)
+
+        def keeping(path):
+            opened.append(opening(path))
+            return opened[-1]
+
+        def snapshots(connection, provider):
+            listed.append((connection.in_transaction, provider))
+            return listing(connection, provider)
+
+        writer = storage.open_database(self.path)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")                       # another process holds the write lock
+        self.addCleanup(writer.rollback)
+        with mock.patch.object(api, "read_offers", side_effect=recording), \
+                mock.patch.object(storage, "open_database", side_effect=keeping), \
+                mock.patch.object(storage, "get_successful_snapshots", side_effect=snapshots):
+            data = self.data(T0 + 2 * HOUR)
+            self.assertEqual(api.free(self.path, now=T0 - HOUR)["error"]["code"], "time_before_data")
+        self.assertEqual(([row["offering_id"] for row in data["rows"]],
+                          [row["offering_id"] for row in data["ended"]]), (["m"], ["went"]))
+        self.assertEqual((seen, listed), ([(True, ("openrouter",))], [(True, "openrouter")] * 2))
+        self.assertEqual(len(opened), 2)
+        for connection in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+        self.assertEqual((digest(self.path), sorted(item.name for item in self.directory.iterdir())), (before, names))
+
+    def test_the_same_database_and_time_give_the_same_bytes(self):
+        self.openrouter((0, catalog(b=FREE, a=FREE, c=EXTRA)), (1, catalog(c=PAID, a=FREE)),
+                        (2, catalog(a=FREE, b=FREE)))
+        first, second = (json.dumps(api.free(self.path, now=T0 + 3 * HOUR), sort_keys=True) for _ in range(2))
+        self.assertEqual(first, second)
+        self.assertIn('"ended": [{', first)
+
+    def test_an_offer_is_listed_when_one_of_its_free_groups_applies_and_counted_when_none_does(self):
+        self.openrouter((0, catalog(applies=FREE, waits=FREE, both=FREE, old=FREE, paid=PAID)),
+                        (2, catalog(applies=FREE, waits=FREE, both=FREE, paid=PAID)))
+        reading = api.read_offers
+
+        def restricted(connection, **named):
+            report = reading(connection, **named)
+            ids = {offer.offer_key.exact_provider_catalog_id: offer.offer_id for offer in report.offers}
+            made = []
+            for item in report.free_discoveries:
+                waiting = SimpleNamespace(offer_id=item.offer_id, freshness=item.freshness, current_discoverable=False)
+                if item.offer_id == ids["waits"]:
+                    made.extend([waiting, waiting])                 # two free groups, neither applies now
+                elif item.offer_id == ids["both"]:
+                    made.extend([waiting, item])                    # two free groups, the second applies now
+                else:
+                    made.append(item)
+            parts = {field.name: getattr(report, field.name) for field in dataclasses.fields(report)}
+            return SimpleNamespace(**dict(parts, free_discoveries=tuple(made)), offers=report.offers)
+
+        now = T0 + 2 * HOUR
+        self.assertEqual((self.listed(now), self.data(now)["not_listed"]),
+                         (["applies", "both", "waits"], {"not_applicable_now": 0}))
+        with mock.patch.object(api, "read_offers", side_effect=restricted):
+            data = self.data(now)
+            self.assertEqual(([row["offering_id"] for row in data["rows"]], data["not_listed"]),
+                             (["applies", "both"], {"not_applicable_now": 1}))
+            self.assertEqual([row["offering_id"] for row in data["ended"]], ["old"])
+            stale = self.data(now + DAY)
+            self.assertEqual((stale["rows"], stale["not_listed"]), ([], {"not_applicable_now": 0}))
+
+    # The point the spec left to be confirmed by test (section 7.1): for the endings absent and
+    # not_readable, the first stored snapshot after a run's last one is the snapshot that closed it.
+    # Every history of four snapshots is tried, for 256 offers at once, with one snapshot that cannot be
+    # interpreted or one reset of time order at each place, against a model that knows only the history.
+
+    LETTERS = {"F": FREE, "G": EXTRA, "P": PAID}                # A: not in the catalog
+    ENDINGS = {"P": "no_longer_free", "A": "absent", "U": "not_readable"}
+
+    def history(self, unreadable=None, reset=None):
+        """Four snapshots of every four-letter history. Returns the observation and completion times."""
+        names = ["".join(letters) for letters in itertools.product("FGPA", repeat=4)]
+        observed, completed = [], []
+        for place in range(4):
+            hours = 10 * place + (20 if reset is not None and place > reset else 0)
+            took = 11 * HOUR if place == reset else timedelta(0)
+            made = catalog({name: self.LETTERS[name[place]] for name in names if name[place] != "A"}, kept=PAID)
+            self.openrouter((hours, made), took=took, miscount=1 if place == unreadable else 0)
+            observed.append(T0 + hours * HOUR)
+            completed.append(T0 + hours * HOUR + took)
+        return names, observed, completed
+
+    def model(self, name, unreadable, observed, completed):
+        """The ended rows and the start of the open run, from the letters alone."""
+        seen = "".join("U" if place == unreadable else letter for place, letter in enumerate(name))
+        ended, open_since, place = [], None, 0
+        while place < 4:
+            if seen[place] not in "FG":
+                place += 1
+                continue
+            last = place
+            while last + 1 < 4 and seen[last + 1] in "FG":
+                last += 1
+            if last + 1 == 4:
+                open_since = api.time_text(observed[place])
+            else:
+                after = seen[last + 1]
+                ended.append({"offering_id": name, "reason": self.ENDINGS[after],
+                              "free_since": api.time_text(observed[place]),
+                              "last_free_at": api.time_text(observed[last]), "last_free_snapshot_id": last + 1,
+                              "ended_at": api.time_text(observed[last + 1] if after == "P" else completed[last + 1]),
+                              "ended_snapshot_id": last + 2})
+            place = last + 1
+        return ended, open_since
+
+    def test_every_history_of_four_snapshots_ends_where_the_model_says(self):
+        cases = [{}] + [{"unreadable": place} for place in range(4)] + [{"reset": place} for place in range(1, 4)]
+        for case in cases:
+            with self.subTest(**case):
+                self.path.unlink(missing_ok=True)
+                names, observed, completed = self.history(**case)
+                ended, since = [], {}
+                for name in sorted(names):
+                    rows, open_since = self.model(name, case.get("unreadable"), observed, completed)
+                    ended.extend(rows)
+                    if open_since is not None:
+                        since[name] = open_since
+                data = self.data(completed[-1] + HOUR)
+                self.assertEqual([{key: value for key, value in row.items() if key not in ("provider", "offer_id")}
+                                  for row in data["ended"]], ended)
+                self.assertEqual({row["offering_id"]: row["groups"][0]["free"]["free_since"]
+                                  for row in data["rows"]}, since)
+                self.assertTrue(ended and (since or case.get("unreadable") == 3))
+
+
+class FreePartsTests(unittest.TestCase):
+    """Parts of ``free`` that no stored history reaches, tried on stand-ins with the fields read."""
+
+    @staticmethod
+    def offer(*occurrences):
+        """Occurrences as (presence episode, close reason, free or not), observed an hour apart."""
+        made = [SimpleNamespace(presence_episode=episode, close_reason=reason,
+                                first_observed_at=T0 + 2 * index * HOUR, last_observed_at=T0 + (2 * index + 1) * HOUR,
+                                first_snapshot_id=10 * index + 1, last_snapshot_id=10 * index + 2)
+                for index, (episode, reason, _) in enumerate(occurrences)]
+        offer = SimpleNamespace(offer_id="x", occurrences=made,
+                                offer_key=SimpleNamespace(exact_provider_catalog_id="Vendor/X:free"))
+        free = {("x", index) for index, (_, _, is_free) in enumerate(occurrences) if is_free} | {("y", 0), ("y", 1)}
+        return offer, free
+
+    def view(self, free, following=()):
+        return SimpleNamespace(free_occurrences=free, following={
+            before: SimpleNamespace(id=after, completed_at=at) for before, after, at in following})
+
+    def test_a_run_is_consecutive_free_occurrences_of_one_presence_episode(self):
+        changed, reset, absent, unreadable, still = (
+            api.CloseReason.CONTENT_CHANGED, api.CloseReason.TIME_ORDER_RESET, api.CloseReason.ABSENT,
+            api.CloseReason.UNINTERPRETABLE, api.CloseReason.OPEN)
+        for occurrences, runs in (
+                ([(0, still, True)], [(0, 0)]),
+                ([(0, still, False)], []),
+                ([(0, changed, True), (0, reset, True), (0, still, True)], [(0, 2)]),
+                ([(0, changed, True), (0, changed, False), (0, still, True)], [(0, 0), (2, 2)]),
+                ([(0, absent, True), (1, still, True)], [(0, 0), (1, 1)]),
+                ([(0, unreadable, True), (1, changed, True), (1, absent, True), (2, still, False)], [(0, 0), (1, 2)]),
+                ([(0, changed, False), (0, changed, True), (0, reset, True), (0, absent, False), (1, still, True)],
+                 [(1, 2), (4, 4)])):
+            with self.subTest(occurrences=occurrences):
+                offer, free = self.offer(*occurrences)
+                self.assertEqual(api._free_runs(self.view(free), offer), runs)
+
+    def test_each_way_of_closing_has_its_reason_and_its_time(self):
+        changed, reset, absent, unreadable, still = (
+            api.CloseReason.CONTENT_CHANGED, api.CloseReason.TIME_ORDER_RESET, api.CloseReason.ABSENT,
+            api.CloseReason.UNINTERPRETABLE, api.CloseReason.OPEN)
+        offer, free = self.offer((0, changed, True), (0, reset, True), (0, absent, False),      # occurrences 0 to 2
+                                 (1, unreadable, True), (2, absent, True), (3, still, True))    # occurrences 3 to 5
+        view = self.view(free, [(32, 33, T0 + 50 * HOUR), (42, 77, T0 + 60 * HOUR), (12, 13, T0 + 99 * HOUR)])
+        rows = api._ended(view, offer, T0 + 61 * HOUR)
+        self.assertEqual([{key: value for key, value in row.items() if key not in ("provider", "offering_id",
+                                                                                    "offer_id")} for row in rows], [
+            {"reason": "no_longer_free", "free_since": T0_TEXT, "last_free_at": "2026-11-01T15:00:00Z",
+             "last_free_snapshot_id": 12, "ended_at": "2026-11-01T16:00:00Z", "ended_snapshot_id": 21},
+            {"reason": "not_readable", "free_since": "2026-11-01T18:00:00Z", "last_free_at": "2026-11-01T19:00:00Z",
+             "last_free_snapshot_id": 32, "ended_at": "2026-11-03T14:00:00Z", "ended_snapshot_id": 33},
+            {"reason": "absent", "free_since": "2026-11-01T20:00:00Z", "last_free_at": "2026-11-01T21:00:00Z",
+             "last_free_snapshot_id": 42, "ended_at": "2026-11-04T00:00:00Z", "ended_snapshot_id": 77}])
+        self.assertEqual({(row["provider"], row["offering_id"], row["offer_id"]) for row in rows},
+                         {("openrouter", "Vendor/X:free", "x")})
+
+    def test_a_run_closed_by_a_reset_of_time_order_ends_at_the_occurrence_that_follows(self):
+        offer, free = self.offer((0, api.CloseReason.TIME_ORDER_RESET, True), (0, api.CloseReason.OPEN, False))
+        (row,) = api._ended(self.view(free), offer, T0 + 3 * HOUR)
+        self.assertEqual((row["reason"], row["ended_at"], row["ended_snapshot_id"]),
+                         ("no_longer_free", "2026-11-01T14:00:00Z", 11))
+
+    def test_an_ending_with_no_later_snapshot_is_not_guessed(self):
+        for reason in (api.CloseReason.ABSENT, api.CloseReason.UNINTERPRETABLE):
+            with self.subTest(reason=reason):
+                offer, free = self.offer((0, reason, True))
+                with self.assertRaises(KeyError):
+                    api._ended(self.view(free, [(1, 2, T0)]), offer, T0 + 5 * HOUR)
+
+    def test_the_recent_period_is_thirty_days_exactly(self):
+        self.assertEqual(api.RECENT, timedelta(days=30))
+        offer, free = self.offer((0, api.CloseReason.ABSENT, True))
+        view = self.view(free, [(2, 3, T0)])
+        self.assertEqual(len(api._ended(view, offer, T0 + 30 * DAY - timedelta(microseconds=1))), 1)
+        self.assertEqual(api._ended(view, offer, T0 + 30 * DAY), [])
+
+
 class RowPartsTests(unittest.TestCase):
     """Parts of the row that no OpenRouter row reaches today, tried on stand-ins with the fields read."""
 
@@ -810,9 +1297,10 @@ class BoundaryTests(unittest.TestCase):
     def test_the_module_imports_what_the_units_need_and_nothing_else(self):
         self.assertEqual(self.imports(), {
             "__future__:annotations", "os", "sqlite3", "contextlib:contextmanager", "datetime:datetime",
-            "datetime:timezone", "decimal:Decimal", "pathlib:Path",
+            "datetime:timedelta", "datetime:timezone", "decimal:Decimal", "pathlib:Path",
             "model_price_watcher:storage",
             "model_price_watcher.offers.interpret:read_offers",
+            "model_price_watcher.offers.model:CloseReason",
             "model_price_watcher.offers.model:FreshnessState", "model_price_watcher.offers.model:Presence",
             "model_price_watcher.offers.model:TimeRestrictionKind",
             "model_price_watcher.offers.values:ValueState",

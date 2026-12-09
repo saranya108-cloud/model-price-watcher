@@ -1,4 +1,4 @@
-"""The candidate interface of Model Price Watcher (Phase B, units B1 and B2): ``api_version`` 0.1.
+"""The candidate interface of Model Price Watcher (Phase B, units B1 to B3): ``api_version`` 0.1.
 
 This is the only supported import surface. Every function returns one envelope, a dict made only of
 JSON types, and never raises:
@@ -7,9 +7,10 @@ JSON types, and never raises:
     {"api_version": "0.1", "ok": false, "command": ..., "generated_at": ..., "error": {...}}
 
 Unit B1 holds the envelope, the error answers, the database path, ``providers``, ``provider`` and the
-three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. A query
-never creates or changes a database. It is the one production module outside ``offers/`` that imports
-``offers`` (matrix row GB-3 as amended for Phase B).
+three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. Unit B3
+adds ``free`` and its list of free runs that ended. A query never creates or changes a database. It is
+the one production module outside ``offers/`` that imports ``offers`` (matrix row GB-3 as amended for
+Phase B).
 
 Every fact about an offer comes from the report of ``offers.interpret.read_offers``. This module adds
 no pricing rule: it selects, orders and labels records that report already holds.
@@ -20,13 +21,13 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
 from model_price_watcher import storage
 from model_price_watcher.offers.interpret import read_offers
-from model_price_watcher.offers.model import FreshnessState, Presence, TimeRestrictionKind
+from model_price_watcher.offers.model import CloseReason, FreshnessState, Presence, TimeRestrictionKind
 from model_price_watcher.offers.values import ValueState
 from model_price_watcher.providers.cheaper_inference import STREAM_ID as CHEAPER_INFERENCE
 
@@ -36,6 +37,7 @@ KNOWN_PROVIDERS = (CHEAPER_INFERENCE, OPENROUTER)          # in the order every 
 DATABASE_VARIABLE = "MPW_DB"
 REFRESH_REMEDY = "run mpw refresh"
 SUGGESTION_LIMIT = 20
+RECENT = timedelta(days=30)                                 # the recent period of spec section 7
 
 SUPPORTED, STALE, UNAVAILABLE, NO_SOURCE, EVIDENCE_ONLY = (
     "supported", "stale", "unavailable", "no_source", "evidence_only")
@@ -228,6 +230,7 @@ class _View:
         self.assessments = {(item.offer_id, item.occurrence_index, item.group_index): item
                             for item in report.free_assessments}
         self.free_occurrences = {(item.offer_id, item.occurrence_index) for item in report.free_assessments}
+        self.following = dict(zip((snapshot.id for snapshot in snapshots), snapshots[1:]))
         entry = {"state": _state(report),
                  "last_successful_refresh": time_text(max(snapshot.completed_at for snapshot in snapshots))}
         if entry["state"] == STALE:
@@ -330,3 +333,75 @@ def price(text: str, database: str | os.PathLike | None = None, now: datetime | 
                     "suggestions": {"offering_ids": found[:SUGGESTION_LIMIT], "total": len(found)},
                     "coverage": view.coverage}
     return _answer("price", now, body)
+
+
+# ---------------------------------------------------------------------------
+# ``free`` and the free runs that ended (interface spec section 7.1).
+
+_ENDINGS = {CloseReason.CONTENT_CHANGED: "no_longer_free", CloseReason.TIME_ORDER_RESET: "no_longer_free",
+            CloseReason.ABSENT: "absent", CloseReason.UNINTERPRETABLE: "not_readable"}
+
+
+def _free_runs(view: _View, offer) -> list[tuple[int, int]]:
+    """The free runs of one offer, each as the indexes of its first and last occurrence: the longest
+    series of consecutive occurrences, in one presence episode, each with a FREE assessment."""
+    runs: list[tuple[int, int]] = []
+    for index, occurrence in enumerate(offer.occurrences):
+        if (offer.offer_id, index) not in view.free_occurrences:
+            continue
+        if runs and runs[-1][1] == index - 1 \
+                and offer.occurrences[index - 1].presence_episode == occurrence.presence_episode:
+            runs[-1] = (runs[-1][0], index)
+        else:
+            runs.append((index, index))
+    return runs
+
+
+def _ended(view: _View, offer, moment: datetime) -> list[dict]:
+    """One row for each free run of the offer that has closed and whose end is in the recent period."""
+    rows = []
+    for first, last in _free_runs(view, offer):
+        closing = offer.occurrences[last]
+        if closing.close_reason is CloseReason.OPEN:
+            continue
+        reason = _ENDINGS[closing.close_reason]
+        if reason == "no_longer_free":                     # the occurrence that follows, in the same episode
+            following = offer.occurrences[last + 1]
+            ended_at, ended_snapshot_id = following.first_observed_at, following.first_snapshot_id
+        else:                                              # the first stored snapshot after the run's last one
+            snapshot = view.following[closing.last_snapshot_id]
+            ended_at, ended_snapshot_id = snapshot.completed_at, snapshot.id
+        if moment - ended_at < RECENT:
+            rows.append({"provider": OPENROUTER,
+                         "offering_id": offer.offer_key.exact_provider_catalog_id,
+                         "offer_id": offer.offer_id,
+                         "reason": reason,
+                         "free_since": time_text(offer.occurrences[first].first_observed_at),
+                         "last_free_at": time_text(closing.last_observed_at),
+                         "last_free_snapshot_id": closing.last_snapshot_id,
+                         "ended_at": time_text(ended_at),
+                         "ended_snapshot_id": ended_snapshot_id})
+    return rows
+
+
+def free(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """Every OpenRouter offer with a FREE price group that is currently discoverable, at any assurance and
+    with every warning in its row, and the free runs that ended in the recent period."""
+    def body(moment: datetime) -> dict:
+        with _reading(database) as connection:
+            view = _View(connection, moment)
+            discoveries = view.report.free_discoveries
+            listed = {item.offer_id for item in discoveries if item.current_discoverable}
+            fresh = {item.offer_id for item in discoveries
+                     if item.freshness is not None and item.freshness.state is FreshnessState.FRESH}
+            offers = sorted(view.report.offers,
+                            key=lambda offer: (offer.offer_key.exact_provider_catalog_id, offer.offer_id))
+            ended = []
+            if view.coverage[OPENROUTER]["state"] != STALE:
+                for offer in offers:
+                    ended.extend(sorted(_ended(view, offer, moment), key=lambda row: row["ended_snapshot_id"]))
+            return {"rows": [_offer_row(view, offer) for offer in offers if offer.offer_id in listed],
+                    "ended": ended,
+                    "not_listed": {"not_applicable_now": len(fresh - listed)},
+                    "coverage": view.coverage}
+    return _answer("free", now, body)
