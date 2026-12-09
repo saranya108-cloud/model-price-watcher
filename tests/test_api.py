@@ -1,7 +1,7 @@
-"""Phase B units B1 to B3. B1: the envelope, the error answers, the database path, ``providers``,
+"""Phase B units B1 to B4. B1: the envelope, the error answers, the database path, ``providers``,
 ``provider`` and the three commands with no supported source (interface spec sections 3, 4, 5 and 8;
 ruling 94). B2: the offer row and ``price`` (sections 4 and 6). B3: ``free`` and the free runs that
-ended (sections 4 and 7.1)."""
+ended (sections 4 and 7.1). B4: ``deals`` (sections 4 and 7.2)."""
 
 import ast
 import dataclasses
@@ -41,6 +41,8 @@ PER_MILLION = {"kind": "token", "quantity": 1000000}
 PAID, CHEAP, FREE = ("0.000002", "0.000006"), ("0.000001", "0.000006"), ("0", "0")
 EXTRA = ("0", "0", ("image", "0.01"))                      # zero rates and a further pricing key: possibly free
 UNKNOWN_LIMIT = {"code": "usage_limit_unknown", "amount": None}
+PAID_EXTRA = ("0.000002", "0.000006", ("image", "0.01"))   # paid, with the same further pricing key
+NOTHING_HELD_BACK = {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0}
 
 
 def catalog(models=(), **named):
@@ -1172,6 +1174,386 @@ class FreePartsTests(unittest.TestCase):
         self.assertEqual(api._ended(view, offer, T0 + 30 * DAY), [])
 
 
+def decrease(observed_at, prompt, completion, group_index=0):
+    """An observed price decrease as ``deals`` gives it; each rate is (previous, current) per million."""
+    def direction(pair):
+        return "unchanged" if pair[0] == pair[1] else "decrease"
+    return {"kind": "observed_price_decrease", "group_index": group_index, "observed_at": observed_at,
+            "changes": [{"dimension": "input_tokens", "previous": prompt[0], "current": prompt[1],
+                         "direction": direction(prompt)},
+                        {"dimension": "output_tokens", "previous": completion[0], "current": completion[1],
+                         "direction": direction(completion)}]}
+
+
+class DealsTests(ApiCase):
+    def data(self, now, **named):
+        answer = api.deals(self.path, now=now, **named)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["command"], "deals")
+        self.assertEqual(set(answer["data"]), {"rows", "not_listed", "coverage"})
+        self.assertEqual(set(answer["data"]["not_listed"]), set(NOTHING_HELD_BACK))
+        return answer["data"]
+
+    def reasons(self, now):
+        return {row["offering_id"]: row["reasons"] for row in self.data(now)["rows"]}
+
+    def test_the_whole_answer(self):
+        self.openrouter((0, catalog(m=PAID, kept=PAID)), (2, catalog(m=CHEAP, kept=PAID)))
+        answer = api.deals(self.path, now=T0 + 3 * HOUR)
+        self.assertEqual(answer, {
+            "api_version": "0.1", "ok": True, "command": "deals", "generated_at": "2026-11-01T15:00:00Z",
+            "data": {
+                "rows": [{
+                    "provider": "openrouter", "offering_id": "m", "offer_id": identity("m"),
+                    "observed_at": "2026-11-01T14:00:00Z",
+                    "source": {"snapshot_id": 2, "location": LOCATION},
+                    "policy": {"id": "mpw-offers-openrouter", "version": 1},
+                    "freshness": {"state": "fresh", "deadline": "2026-11-02T14:00:00Z"},
+                    "status": {"current": True, "reasons": []},
+                    "groups": [{"group_index": 0, "prices": rates("1", "6"), "free": None}],
+                    "unresolved_programs": [],
+                    "reasons": [{
+                        "kind": "observed_price_decrease", "group_index": 0, "observed_at": "2026-11-01T14:00:00Z",
+                        "changes": [{"dimension": "input_tokens", "previous": "2", "current": "1",
+                                     "direction": "decrease"},
+                                    {"dimension": "output_tokens", "previous": "6", "current": "6",
+                                     "direction": "unchanged"}]}]}],
+                "not_listed": {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0},
+                "coverage": {CI: {"state": "no_source", "last_successful_refresh": None},
+                             "openrouter": {"state": "supported", "last_successful_refresh": "2026-11-01T14:00:00Z"}}}})
+        self.assertEqual(json.loads(json.dumps(answer)), answer)
+
+    def test_a_row_is_the_row_price_gives_with_its_reasons(self):
+        self.openrouter((0, catalog(b=PAID, a=PAID, c=PAID)), (1, catalog(b=CHEAP, a=FREE, c=PAID)))
+        now = T0 + 2 * HOUR
+        rows = self.data(now)["rows"]
+        self.assertEqual([row["offering_id"] for row in rows], ["a", "b"])
+        for row in rows:
+            self.assertEqual(list(row)[-1], "reasons")
+            self.assertEqual({key: value for key, value in row.items() if key != "reasons"},
+                             api.price(row["offering_id"], self.path, now=now)["data"]["offer"])
+
+    def test_only_a_decrease_is_listed_and_it_is_never_called_a_discount(self):
+        self.openrouter(
+            (0, catalog(down=PAID, both=PAID, up=CHEAP, mixed=PAID, same=PAID, new_key=PAID)),
+            (1, catalog(down=CHEAP, both=("0.000001", "0.000005"), up=PAID, mixed=("0.000001", "0.000007"), same=PAID,
+                        new_key=("0.000001", "0.000006", ("image", "0.01")), arrived=CHEAP)))
+        data = self.data(T0 + HOUR)
+        self.assertEqual({row["offering_id"]: row["reasons"] for row in data["rows"]}, {
+            "both": [decrease("2026-11-01T13:00:00Z", ("2", "1"), ("6", "5"))],
+            "down": [decrease("2026-11-01T13:00:00Z", ("2", "1"), ("6", "6"))]})
+        self.assertEqual(data["not_listed"], NOTHING_HELD_BACK)     # the others are not deal candidates at all
+        text = json.dumps(api.deals(self.path, now=T0 + HOUR))
+        self.assertNotIn("discount", text)
+        self.assertNotIn("promo", text)
+
+    def test_a_decrease_is_listed_for_thirty_days_from_when_it_was_observed(self):
+        self.openrouter((0, catalog(m=PAID)), (1, catalog(m=CHEAP)), (30 * 24 - 2, catalog(m=CHEAP)))
+        seen = T0 + HOUR
+        listed = [decrease("2026-11-01T13:00:00Z", ("2", "1"), ("6", "6"))]
+        for now in (seen + 30 * DAY - timedelta(minutes=1), seen + 30 * DAY - timedelta(microseconds=1)):
+            with self.subTest(now=now):
+                data = self.data(now)
+                self.assertEqual(({row["offering_id"]: row["reasons"] for row in data["rows"]}, data["not_listed"]),
+                                 ({"m": listed}, NOTHING_HELD_BACK))
+        for now in (seen + 30 * DAY, seen + 30 * DAY + HOUR):
+            with self.subTest(now=now):
+                data = self.data(now)
+                self.assertEqual((data["rows"], data["coverage"]["openrouter"]["state"]), ([], "supported"))
+                self.assertEqual(data["not_listed"],
+                                 {"candidates": 1, "decrease_not_recent": 1, "free_usage_limit_unknown": 0})
+
+    def test_a_price_that_drops_to_zero_is_a_deal_for_the_decrease_with_its_free_warnings(self):
+        self.openrouter((0, catalog(m=PAID)), (1, catalog(m=FREE)))
+        (row,) = self.data(T0 + 2 * HOUR)["rows"]
+        self.assertEqual(row["reasons"], [decrease("2026-11-01T13:00:00Z", ("2", "0"), ("6", "0"))])   # not "free"
+        self.assertEqual(row["groups"], [{
+            "group_index": 0, "prices": rates("0", "0"),
+            "free": {"assurance": "verified", "warnings": [UNKNOWN_LIMIT], "unresolved": ["$.usage_limits"],
+                     "free_since": "2026-11-01T13:00:00Z", "stated_end": None}}])
+        self.openrouter((30 * 24 - 2, catalog(m=FREE)))
+        late = self.data(T0 + HOUR + 30 * DAY)
+        self.assertEqual((late["rows"], late["not_listed"]),
+                         ([], {"candidates": 1, "decrease_not_recent": 1, "free_usage_limit_unknown": 1}))
+        self.assertEqual([row["offering_id"] for row in api.free(self.path, now=T0 + HOUR + 30 * DAY)["data"]["rows"]],
+                         ["m"])                                      # still under free
+
+    def test_a_free_offer_whose_usage_limit_is_unknown_is_not_listed_for_being_free(self):
+        self.openrouter((0, catalog(always=FREE, paid=PAID)), (1, catalog(always=FREE, paid=PAID)))
+        data = self.data(T0 + HOUR)
+        self.assertEqual((data["rows"], data["not_listed"]),
+                         ([], {"candidates": 1, "decrease_not_recent": 0, "free_usage_limit_unknown": 1}))
+
+    def test_a_possibly_free_offer_is_listed_only_with_a_decrease_and_shows_its_unresolved_charges(self):
+        self.openrouter((0, catalog(fell=PAID_EXTRA, always=EXTRA)), (1, catalog(fell=EXTRA, always=EXTRA)))
+        data = self.data(T0 + HOUR)
+        (row,) = data["rows"]
+        self.assertEqual((row["offering_id"], row["reasons"]),
+                         ("fell", [decrease("2026-11-01T13:00:00Z", ("2", "0"), ("6", "0"))]))
+        self.assertEqual(row["groups"][0]["free"], {
+            "assurance": "possible",
+            "warnings": [{"code": "additional_charges_unresolved", "amount": None}, UNKNOWN_LIMIT],
+            "unresolved": ["$.uninterpreted[0]", "$.usage_limits"],
+            "free_since": "2026-11-01T13:00:00Z", "stated_end": None})
+        self.assertEqual(data["not_listed"], NOTHING_HELD_BACK)     # a possibly free offer is no deal candidate
+
+    def test_the_decrease_is_the_one_into_the_price_the_offer_has_now(self):
+        self.openrouter((0, catalog(twice=PAID, back=PAID, held=PAID, gone=PAID, kept=PAID)),
+                        (1, catalog(twice=CHEAP, back=CHEAP, held=CHEAP, gone=CHEAP, kept=PAID)),
+                        (2, catalog(twice=("0.0000005", "0.000006"), back=PAID, held=CHEAP, kept=PAID)),
+                        (3, catalog(twice=("0.0000005", "0.000006"), back=PAID, held=CHEAP, kept=PAID)))
+        self.assertEqual(self.reasons(T0 + 3 * HOUR), {
+            "held": [decrease("2026-11-01T13:00:00Z", ("2", "1"), ("6", "6"))],
+            "twice": [decrease("2026-11-01T14:00:00Z", ("1", "0.5"), ("6", "6"))]})
+        self.assertEqual(self.data(T0 + 3 * HOUR)["not_listed"], NOTHING_HELD_BACK)
+
+    def test_rows_are_ordered_by_offering_id_not_by_the_order_of_the_report(self):
+        names = ["zeta", "alpha", "mid", "beta", "omega", "gamma"]
+        self.openrouter((0, catalog({name: PAID for name in names})), (1, catalog({name: CHEAP for name in names})))
+        self.assertNotEqual(sorted(names, key=identity), sorted(names))      # the report is in offer id order
+        self.assertEqual([row["offering_id"] for row in self.data(T0 + HOUR)["rows"]], sorted(names))
+
+    def test_a_decrease_seen_again_after_an_absence_is_not_a_decrease(self):
+        self.openrouter((0, catalog(m=PAID, kept=PAID)), (1, catalog(kept=PAID)), (2, catalog(m=CHEAP, kept=PAID)))
+        data = self.data(T0 + 2 * HOUR)
+        self.assertEqual((data["rows"], data["not_listed"]), ([], NOTHING_HELD_BACK))
+
+    def test_stale_data_gives_no_deal_and_says_so(self):
+        self.openrouter((0, catalog(m=PAID, f=FREE)), (1, catalog(m=CHEAP, f=FREE)))
+        fresh = self.data(T0 + HOUR + DAY - timedelta(microseconds=1))
+        self.assertEqual(([row["offering_id"] for row in fresh["rows"]], fresh["not_listed"]),
+                         (["m"], {"candidates": 1, "decrease_not_recent": 0, "free_usage_limit_unknown": 1}))
+        for now in (T0 + HOUR + DAY, T0 + 9 * DAY):
+            with self.subTest(now=now):
+                self.assertEqual(self.data(now), {
+                    "rows": [], "not_listed": NOTHING_HELD_BACK,
+                    "coverage": {CI: {"state": "no_source", "last_successful_refresh": None},
+                                 "openrouter": {"state": "stale", "last_successful_refresh": "2026-11-01T13:00:00Z",
+                                                "remedy": "run mpw refresh"}}})
+
+    def test_no_candidate_is_an_answer_with_an_empty_list(self):
+        self.openrouter((0, catalog(m=PAID)), (1, catalog(m=PAID)))
+        data = self.data(T0 + HOUR)
+        self.assertEqual((data["rows"], data["not_listed"]), ([], NOTHING_HELD_BACK))
+
+    def altered(self, change):
+        """``read_offers`` with ``change(report, ids)`` giving the parts of the report to replace."""
+        reading = api.read_offers
+
+        def read(connection, **named):
+            report = reading(connection, **named)
+            ids = {offer.offer_key.exact_provider_catalog_id: offer.offer_id for offer in report.offers}
+            parts = {field.name: getattr(report, field.name) for field in dataclasses.fields(report)}
+            return SimpleNamespace(**dict(parts, **change(report, ids)), offers=report.offers)
+
+        return mock.patch.object(api, "read_offers", side_effect=read)
+
+    def test_an_unresolved_program_is_shown_beside_the_deal_which_is_still_listed(self):
+        self.openrouter((0, catalog(m=PAID)), (1, catalog(m=CHEAP)))
+
+        def with_program(report, ids):
+            moved = tuple(SimpleNamespace(                          # the group had another place before
+                offer_id=item.offer_id, to_occurrence=item.to_occurrence, to_group=item.to_group, from_group=3,
+                observed_at=item.observed_at, dimension_changes=item.dimension_changes) for item in report.changes)
+            return {"changes": moved, "unresolved_programs": (
+                UnresolvedProgramFact(ids["m"], 0, "old-campaign", ProgramReferenceKind.CAMPAIGN),
+                UnresolvedProgramFact(ids["m"], 1, "launch-promo", ProgramReferenceKind.PROMOTION))}
+
+        with self.altered(with_program):
+            (row,) = self.data(T0 + HOUR)["rows"]
+        self.assertEqual(row["unresolved_programs"], [{"reference": "launch-promo", "kind": "promotion"}])
+        self.assertEqual(row["reasons"], [decrease("2026-11-01T13:00:00Z", ("2", "1"), ("6", "6"))])
+
+    def test_a_free_reason_is_listed_when_the_usage_limit_is_not_unknown(self):
+        self.openrouter((0, catalog(fell=PAID, always=FREE, limited=FREE)), (1, catalog(fell=FREE, always=FREE,
+                                                                                         limited=FREE)))
+
+        def with_known_limits(report, ids):
+            made = []
+            for item in report.free_assessments:
+                known = SimpleNamespace(
+                    offer_id=item.offer_id, occurrence_index=item.occurrence_index, group_index=item.group_index,
+                    assurance=item.assurance, unresolved=(),
+                    warnings=tuple(warning for warning in item.warnings
+                                   if warning.code.value != "usage_limit_unknown"))
+                made.append(item if item.offer_id == ids["limited"] else known)
+            return {"free_assessments": tuple(made)}
+
+        with self.altered(with_known_limits):
+            data = self.data(T0 + HOUR)
+        self.assertEqual({row["offering_id"]: row["reasons"] for row in data["rows"]}, {
+            "always": [{"kind": "free", "group_index": 0, "reason": "free_verified"}],
+            "fell": [decrease("2026-11-01T13:00:00Z", ("2", "0"), ("6", "0")),
+                     {"kind": "free", "group_index": 0, "reason": "free_verified"}]})
+        self.assertEqual(data["not_listed"], {"candidates": 1, "decrease_not_recent": 0,
+                                              "free_usage_limit_unknown": 1})
+        self.assertEqual([row["groups"][0]["free"]["warnings"] for row in data["rows"]], [[], []])
+
+    def test_a_qualified_saving_is_a_reason_and_rows_come_only_from_the_candidates(self):
+        self.openrouter((0, catalog(saves=PAID, fell=PAID)), (1, catalog(saves=PAID, fell=CHEAP)))
+
+        def with_saving(report, ids):
+            named = lambda text: SimpleNamespace(value=text)
+            saving = SimpleNamespace(qualifier=named("batch_savings"), outcome=named("qualified_with_conditions"),
+                                     candidate=SimpleNamespace(group_index=0),
+                                     reference=SimpleNamespace(group_index=1))
+            return {"deal_candidates": (SimpleNamespace(offer_id=ids["saves"], occurrence_index=0, savings=(saving,),
+                                                        free=(), observed_decreases=()),)}
+
+        with self.altered(with_saving):
+            data = self.data(T0 + HOUR)
+        self.assertEqual({row["offering_id"]: row["reasons"] for row in data["rows"]}, {"saves": [{
+            "kind": "saving", "qualifier": "batch_savings", "outcome": "qualified_with_conditions", "group_index": 0,
+            "reference_group_index": 1}]})                          # fell has a decrease but is no candidate here
+        self.assertEqual(data["not_listed"], NOTHING_HELD_BACK)
+
+    def test_no_data_is_one_answer_and_creates_nothing(self):
+        expected = {"code": "no_data", "message": "there is no OpenRouter data yet", "retryable": False,
+                    "remedy": "run mpw refresh"}
+        self.assertEqual(api.deals(self.path, now=T0)["error"], expected)                # no file
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.path.write_bytes(b"")
+        self.assertEqual(api.deals(self.path, now=T0)["error"], expected)                # never initialized
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.path.unlink()
+        storage.open_database(self.path).close()
+        self.assertEqual(api.deals(self.path, now=T0)["error"], expected)                # no snapshot
+        self.cheaper_inference(0)
+        answer = api.deals(self.path, now=T0)                                            # no OpenRouter snapshot
+        self.assertEqual((answer["error"], set(answer), answer["command"]), (expected, ENVELOPE_ERROR, "deals"))
+
+    def test_the_other_refusals(self):
+        self.openrouter((4, catalog(m=PAID)), (5, catalog(m=CHEAP)))
+        self.assertEqual(api.deals(self.path, now=T0)["error"]["code"], "time_before_data")
+        self.assertEqual(api.deals(self.path, now="today")["error"]["code"], "invalid_argument")
+        with mock.patch.object(api, "read_offers", side_effect=RuntimeError("secret detail")):
+            self.assertEqual(api.deals(self.path, now=T0 + 5 * HOUR)["error"],
+                             {"code": "internal_error", "message": "unexpected RuntimeError", "retryable": False})
+        with self.altered(lambda report, ids: {"changes": ()}):       # the decrease it names is not in the report
+            self.assertEqual(api.deals(self.path, now=T0 + 5 * HOUR)["error"],
+                             {"code": "internal_error", "message": "unexpected KeyError", "retryable": False})
+        connection = storage.open_database(self.path)
+        connection.execute("UPDATE snapshots SET completed_at = 'not a time'")
+        connection.close()
+        self.assertEqual(api.deals(self.path, now=T0 + 5 * HOUR)["error"]["code"], "database_invalid")
+
+    def test_the_database_comes_from_the_argument_then_the_variable(self):
+        self.openrouter((0, catalog(m=PAID)), (1, catalog(m=CHEAP)))
+        os.environ["MPW_DB"] = str(self.path)
+        self.assertEqual([row["offering_id"] for row in api.deals(now=T0 + HOUR)["data"]["rows"]], ["m"])
+        self.assertEqual(api.deals(self.directory / "other", now=T0 + HOUR)["error"]["code"], "no_data")
+
+    def test_deals_reads_openrouter_alone_in_one_read_transaction_and_changes_nothing(self):
+        self.openrouter((0, catalog(m=PAID, f=FREE)), (1, catalog(m=CHEAP, f=FREE)))
+        self.cheaper_inference(0)
+        before, names = digest(self.path), sorted(item.name for item in self.directory.iterdir())
+        seen, reading, opened, opening = [], api.read_offers, [], storage.open_database
+
+        def recording(connection, **named):
+            seen.append((connection.in_transaction, named["providers"]))
+            return reading(connection, **named)
+
+        def keeping(path):
+            opened.append(opening(path))
+            return opened[-1]
+
+        writer = storage.open_database(self.path)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")                       # another process holds the write lock
+        self.addCleanup(writer.rollback)
+        with mock.patch.object(api, "read_offers", side_effect=recording), \
+                mock.patch.object(storage, "open_database", side_effect=keeping):
+            self.assertEqual([row["offering_id"] for row in self.data(T0 + 2 * HOUR)["rows"]], ["m"])
+            self.assertEqual(api.deals(self.path, now=T0 - HOUR)["error"]["code"], "time_before_data")
+        self.assertEqual((seen, len(opened)), ([(True, ("openrouter",))], 2))
+        for connection in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+        self.assertEqual((digest(self.path), sorted(item.name for item in self.directory.iterdir())), (before, names))
+
+    def test_the_same_database_and_time_give_the_same_bytes_and_two_answers_share_no_part(self):
+        self.openrouter((0, catalog(b=PAID, a=PAID, c=FREE)), (1, catalog(c=FREE, a=CHEAP, b=CHEAP)))
+        first, second = (api.deals(self.path, now=T0 + 2 * HOUR) for _ in range(2))
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+        self.assertEqual([row["offering_id"] for row in first["data"]["rows"]], ["a", "b"])
+        first["data"]["rows"][0]["reasons"].clear()
+        first["data"]["not_listed"]["candidates"] = 99
+        self.assertEqual(second, api.deals(self.path, now=T0 + 2 * HOUR))
+
+
+class DealsPartsTests(unittest.TestCase):
+    """Parts of ``deals`` that no OpenRouter row reaches today, tried on stand-ins with the fields read."""
+
+    @staticmethod
+    def named(text):
+        return SimpleNamespace(value=text)
+
+    def dimension(self, kind, previous, current, direction, other=None):
+        return SimpleNamespace(dimension=SimpleNamespace(kind=self.named(kind), other=other), previous=previous,
+                               current=current, direction=self.named(direction))
+
+    def test_a_change_keeps_an_amount_that_is_not_known_and_names_another_dimension(self):
+        self.assertEqual(api._change(self.dimension("image", Decimal("0.0400"), Decimal("0.020"), "decrease")),
+                         {"dimension": "image", "previous": "0.04", "current": "0.02", "direction": "decrease"})
+        self.assertEqual(api._change(self.dimension("other", None, Decimal("0"), "unknown", other="seat")),
+                         {"dimension": "other", "dimension_other": "seat", "previous": None, "current": "0",
+                          "direction": "unknown"})
+        self.assertEqual(api._change(self.dimension("request", Decimal("3"), None, "unknown")),
+                         {"dimension": "request", "previous": "3", "current": None, "direction": "unknown"})
+
+    def candidate(self, decreases=(), free=(), savings=()):
+        return SimpleNamespace(
+            offer_id="x", occurrence_index=4, observed_decreases=decreases,
+            free=tuple(SimpleNamespace(group_index=group, reason=self.named(reason)) for group, reason in free),
+            savings=tuple(SimpleNamespace(qualifier=self.named(qualifier), outcome=self.named(outcome),
+                                          candidate=SimpleNamespace(group_index=group),
+                                          reference=SimpleNamespace(group_index=reference))
+                          for qualifier, outcome, group, reference in savings))
+
+    def reasons(self, candidate, now, unknown_limit=(2,)):
+        warning = lambda code: SimpleNamespace(code=code)
+        limit, other = api.FreeWarningCode.USAGE_LIMIT_UNKNOWN, api.FreeWarningCode.USAGE_LIMITED
+        view = SimpleNamespace(assessments={
+            ("x", 4, group): SimpleNamespace(warnings=(warning(other), warning(limit)) if group in unknown_limit
+                                             else (warning(other),)) for group in range(4)})
+        change = lambda hours: SimpleNamespace(observed_at=T0 + hours * HOUR, dimension_changes=(
+            self.dimension("input_tokens", Decimal("2"), Decimal("1"), "decrease"),))
+        changes = {("x", 4, 0): change(0), ("x", 4, 1): change(5), ("x", 3, 3): change(9), ("y", 4, 3): change(9)}
+        return api._reasons(view, changes, candidate, now)
+
+    def test_each_group_of_a_candidate_gives_its_own_reason_in_one_order(self):
+        candidate = self.candidate(decreases=(0, 1), free=((1, "free_qualified"), (2, "free_verified")),
+                                   savings=(("discount_savings", "qualified", 3, 0),
+                                            ("batch_savings", "qualified_with_conditions", 1, 2)))
+        only = [{"dimension": "input_tokens", "previous": "2", "current": "1", "direction": "decrease"}]
+        reasons, old, unknown = self.reasons(candidate, T0 + 5 * HOUR)
+        self.assertEqual(reasons, [
+            {"kind": "observed_price_decrease", "group_index": 0, "observed_at": T0_TEXT, "changes": only},
+            {"kind": "observed_price_decrease", "group_index": 1, "observed_at": "2026-11-01T17:00:00Z",
+             "changes": only},
+            {"kind": "free", "group_index": 1, "reason": "free_qualified"},
+            {"kind": "saving", "qualifier": "discount_savings", "outcome": "qualified", "group_index": 3,
+             "reference_group_index": 0},
+            {"kind": "saving", "qualifier": "batch_savings", "outcome": "qualified_with_conditions",
+             "group_index": 1, "reference_group_index": 2}])
+        self.assertEqual((old, unknown), (False, True))
+
+    def test_each_decrease_is_dated_by_itself_and_what_is_held_back_is_told(self):
+        candidate = self.candidate(decreases=(0, 1), free=((2, "free_verified"),))
+        reasons, old, unknown = self.reasons(candidate, T0 + 30 * DAY)        # group 0 is 30 days old; group 1 is not
+        self.assertEqual(([reason["group_index"] for reason in reasons], old, unknown), ([1], True, True))
+        self.assertEqual(self.reasons(candidate, T0 + 5 * HOUR + 30 * DAY), ([], True, True))
+        self.assertEqual(self.reasons(self.candidate(free=((1, "free_verified"),)), T0), (
+            [{"kind": "free", "group_index": 1, "reason": "free_verified"}], False, False))
+        self.assertEqual(self.reasons(self.candidate(decreases=(1,)), T0 + 5 * HOUR)[1:], (False, False))
+
+    def test_a_decrease_the_report_does_not_hold_is_not_guessed(self):
+        for group in (2, 3):                                     # 3 is held for another occurrence and another offer
+            with self.subTest(group=group):
+                with self.assertRaises(KeyError):
+                    self.reasons(self.candidate(decreases=(group,)), T0)
+
+
 class RowPartsTests(unittest.TestCase):
     """Parts of the row that no OpenRouter row reaches today, tried on stand-ins with the fields read."""
 
@@ -1301,6 +1683,7 @@ class BoundaryTests(unittest.TestCase):
             "model_price_watcher:storage",
             "model_price_watcher.offers.interpret:read_offers",
             "model_price_watcher.offers.model:CloseReason",
+            "model_price_watcher.offers.model:FreeWarningCode",
             "model_price_watcher.offers.model:FreshnessState", "model_price_watcher.offers.model:Presence",
             "model_price_watcher.offers.model:TimeRestrictionKind",
             "model_price_watcher.offers.values:ValueState",

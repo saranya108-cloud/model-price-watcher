@@ -1,4 +1,4 @@
-"""The candidate interface of Model Price Watcher (Phase B, units B1 to B3): ``api_version`` 0.1.
+"""The candidate interface of Model Price Watcher (Phase B, units B1 to B4): ``api_version`` 0.1.
 
 This is the only supported import surface. Every function returns one envelope, a dict made only of
 JSON types, and never raises:
@@ -8,9 +8,9 @@ JSON types, and never raises:
 
 Unit B1 holds the envelope, the error answers, the database path, ``providers``, ``provider`` and the
 three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. Unit B3
-adds ``free`` and its list of free runs that ended. A query never creates or changes a database. It is
-the one production module outside ``offers/`` that imports ``offers`` (matrix row GB-3 as amended for
-Phase B).
+adds ``free`` and its list of free runs that ended. Unit B4 adds ``deals``. A query never creates or
+changes a database. It is the one production module outside ``offers/`` that imports ``offers`` (matrix
+row GB-3 as amended for Phase B).
 
 Every fact about an offer comes from the report of ``offers.interpret.read_offers``. This module adds
 no pricing rule: it selects, orders and labels records that report already holds.
@@ -27,7 +27,9 @@ from pathlib import Path
 
 from model_price_watcher import storage
 from model_price_watcher.offers.interpret import read_offers
-from model_price_watcher.offers.model import CloseReason, FreshnessState, Presence, TimeRestrictionKind
+from model_price_watcher.offers.model import (
+    CloseReason, FreeWarningCode, FreshnessState, Presence, TimeRestrictionKind,
+)
 from model_price_watcher.offers.values import ValueState
 from model_price_watcher.providers.cheaper_inference import STREAM_ID as CHEAPER_INFERENCE
 
@@ -37,7 +39,7 @@ KNOWN_PROVIDERS = (CHEAPER_INFERENCE, OPENROUTER)          # in the order every 
 DATABASE_VARIABLE = "MPW_DB"
 REFRESH_REMEDY = "run mpw refresh"
 SUGGESTION_LIMIT = 20
-RECENT = timedelta(days=30)                                 # the recent period of spec section 7
+RECENT = timedelta(days=30)                                # the recent period of spec section 7
 
 SUPPORTED, STALE, UNAVAILABLE, NO_SOURCE, EVIDENCE_ONLY = (
     "supported", "stale", "unavailable", "no_source", "evidence_only")
@@ -405,3 +407,65 @@ def free(database: str | os.PathLike | None = None, now: datetime | None = None)
                     "not_listed": {"not_applicable_now": len(fresh - listed)},
                     "coverage": view.coverage}
     return _answer("free", now, body)
+
+
+# ---------------------------------------------------------------------------
+# ``deals`` (interface spec section 7.2).
+
+def _change(item) -> dict:
+    """One dimension of an observed change, changed or not."""
+    row = {"dimension": item.dimension.kind.value,
+           "previous": None if item.previous is None else amount_text(item.previous),
+           "current": None if item.current is None else amount_text(item.current),
+           "direction": item.direction.value}
+    if item.dimension.other is not None:
+        row["dimension_other"] = item.dimension.other
+    return row
+
+
+def _reasons(view: _View, changes: dict, candidate, moment: datetime) -> tuple[list[dict], bool, bool]:
+    """The reasons a deal candidate is listed for: its observed decreases of the recent period, its FREE
+    reasons whose usage limit is not unknown, and its qualified savings. Then whether it has a decrease
+    that is not recent, and whether it has a FREE reason whose usage limit is unknown."""
+    place, reasons, old, unknown = (candidate.offer_id, candidate.occurrence_index), [], False, False
+    for group_index in candidate.observed_decreases:
+        change = changes[(*place, group_index)]
+        if moment - change.observed_at < RECENT:
+            reasons.append({"kind": "observed_price_decrease", "group_index": group_index,
+                            "observed_at": time_text(change.observed_at),
+                            "changes": [_change(item) for item in change.dimension_changes]})
+        else:
+            old = True
+    for item in candidate.free:
+        warnings = view.assessments[(*place, item.group_index)].warnings
+        if any(warning.code is FreeWarningCode.USAGE_LIMIT_UNKNOWN for warning in warnings):
+            unknown = True
+        else:
+            reasons.append({"kind": "free", "group_index": item.group_index, "reason": item.reason.value})
+    for item in candidate.savings:
+        reasons.append({"kind": "saving", "qualifier": item.qualifier.value, "outcome": item.outcome.value,
+                        "group_index": item.candidate.group_index,
+                        "reference_group_index": item.reference.group_index})
+    return reasons, old, unknown
+
+
+def deals(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """The deal candidates of the report that have a reason to be listed, each as its offer row with the
+    reasons. A decrease is an observed price decrease: it is never called a discount or a promotion."""
+    def body(moment: datetime) -> dict:
+        with _reading(database) as connection:
+            view = _View(connection, moment)
+            offers = {offer.offer_id: offer for offer in view.report.offers}
+            changes = {(item.offer_id, item.to_occurrence, item.to_group): item for item in view.report.changes}
+            rows, counts = [], {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0}
+            for candidate in view.report.deal_candidates:
+                reasons, old, unknown = _reasons(view, changes, candidate, moment)
+                if reasons:
+                    rows.append(dict(_offer_row(view, offers[candidate.offer_id]), reasons=reasons))
+                else:
+                    counts["candidates"] += 1
+                    counts["decrease_not_recent"] += int(old)
+                    counts["free_usage_limit_unknown"] += int(unknown)
+            rows.sort(key=lambda row: (row["offering_id"], row["offer_id"]))
+            return {"rows": rows, "not_listed": counts, "coverage": view.coverage}
+    return _answer("deals", now, body)
