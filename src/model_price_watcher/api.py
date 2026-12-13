@@ -10,8 +10,8 @@ Unit B1 holds the envelope, the error answers, the database path, ``providers``,
 three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. Unit B3
 adds ``free`` and its list of free runs that ended. Unit B4 adds ``deals``. Unit B5 adds ``refresh``,
 the only function that uses the network or writes, and the answer to a command line that cannot be
-read. A query never creates or changes a database. It is the one production module outside ``offers/``
-that imports ``offers`` (matrix row GB-3 as amended for Phase B).
+read. A query opens the database for reading only, so it never creates or changes one. It is the one
+production module outside ``offers/`` that imports ``offers`` (matrix row GB-3 as amended for Phase B).
 
 Every fact about an offer comes from the report of ``offers.interpret.read_offers``. This module adds
 no pricing rule: it selects, orders and labels records that report already holds.
@@ -109,19 +109,27 @@ def _answer(command: str, now: datetime | None, body) -> dict:
 
 def _open_existing(path: Path) -> sqlite3.Connection | None:
     """The database at ``path``, or None when there is no file or the file was never initialized.
-    Nothing is created and an empty file is left as it is."""
+    The one connection is read-only from the start, so nothing can be created or changed through it."""
     if not path.is_file():
         return None
+    connection = None
     try:
-        probe = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            version = probe.execute("PRAGMA user_version").fetchone()[0]
-        finally:
-            probe.close()
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
+            connection.close()
             return None
-        return storage.open_database(path)
+        if version != storage.SCHEMA_VERSION:
+            raise storage.StorageError(f"schema version {version} is not the supported version")
+        connection.execute("PRAGMA foreign_keys = ON")
+        storage._verify_schema(connection, version)        # the check ``storage.open_database`` makes
+        return connection
     except (storage.StorageError, sqlite3.Error) as failure:
+        if connection is not None:
+            connection.close()
+        if not path.is_file():                             # it went away after the first look: no database
+            return None
         raise _Refusal("database_invalid", f"the database cannot be opened: {failure}") from None
 
 

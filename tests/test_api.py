@@ -224,13 +224,134 @@ class NoDatabaseTests(ApiCase):
         self.assertEqual(self.entries(api.providers(self.path, now=T0)), {CI: UNAVAILABLE, "openrouter": UNAVAILABLE})
         self.assertEqual(list(self.path.iterdir()), [])
 
-    def test_the_file_is_first_opened_for_reading_only(self):
-        storage.open_database(self.path).close()
-        with mock.patch.object(api.sqlite3, "connect", wraps=api.sqlite3.connect) as connecting:
-            api.providers(self.path, now=T0)
-        (first, *_), options = connecting.call_args_list[0]
-        self.assertTrue(first.startswith("file:") and first.endswith("?mode=ro"), first)
-        self.assertEqual(options, {"uri": True})
+    def every_query(self, now=T0):
+        return {"providers": api.providers(self.path, now=now),
+                "provider": api.provider("openrouter", self.path, now=now),
+                "price": api.price("a", self.path, now=now), "free": api.free(self.path, now=now),
+                "deals": api.deals(self.path, now=now)}
+
+    def test_a_query_opens_the_file_once_for_reading_only_and_never_through_the_opener_that_initializes(self):
+        self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
+        with mock.patch.object(api.sqlite3, "connect", wraps=api.sqlite3.connect) as connecting, \
+                mock.patch.object(storage, "open_database", side_effect=AssertionError("the opener that initializes")):
+            answers = self.every_query()
+        self.assertEqual([answer["ok"] for answer in answers.values()], [True] * 5)
+        files = [call for call in connecting.call_args_list if call.args[0] != ":memory:"]
+        self.assertEqual(len(files), 5)                           # one connection for each query
+        for call in files:
+            self.assertTrue(call.args[0].startswith("file:") and call.args[0].endswith("?mode=ro"), call.args[0])
+            self.assertEqual(call.kwargs, {"uri": True, "isolation_level": None})
+
+    def test_nothing_can_be_written_through_the_connection_of_a_query(self):
+        self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
+        before, refused, reading = digest(self.path), [], api.read_offers
+
+        def writing(connection, **named):
+            for statement in ("CREATE TABLE extra (x)", "DELETE FROM snapshots", "PRAGMA user_version = 7"):
+                try:
+                    connection.execute(statement)
+                except sqlite3.OperationalError as failure:
+                    refused.append(str(failure))
+            return reading(connection, **named)
+
+        with mock.patch.object(api, "read_offers", side_effect=writing):
+            answers = self.every_query()
+        self.assertEqual([answer["ok"] for answer in answers.values()], [True] * 5)
+        self.assertEqual(refused, ["attempt to write a readonly database"] * 15)
+        self.assertEqual(digest(self.path), before)
+
+    def test_a_file_that_goes_away_or_is_emptied_after_the_first_look_is_not_created_or_initialized(self):
+        """The race the integrity check of December 13, 2026 found: between seeing the file and opening it,
+        another process removes it or puts an empty file in its place."""
+        connecting = api.sqlite3.connect
+        for emptied in (False, True):
+            with self.subTest(emptied=emptied):
+                self.path.unlink(missing_ok=True)
+                self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
+
+                def changed_first(*given, **named):
+                    if given[0] != ":memory:":
+                        self.path.unlink()
+                        if emptied:
+                            self.path.write_bytes(b"")
+                    return connecting(*given, **named)
+
+                with mock.patch.object(api.sqlite3, "connect", side_effect=changed_first):
+                    answers = self.every_query()
+                    self.assertEqual([answers[name]["error"]["code"] for name in ("price", "free", "deals")],
+                                     ["no_data"] * 3)
+                    self.assertEqual(self.entries(answers["providers"]), {CI: UNAVAILABLE, "openrouter": UNAVAILABLE})
+                    self.assertEqual(answers["provider"]["data"]["provider"]["state"], "unavailable")
+                if emptied:
+                    self.assertEqual(self.path.read_bytes(), b"")
+                    self.path.unlink()
+                self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_a_schema_version_that_is_not_the_supported_one_is_database_invalid_and_unchanged(self):
+        for version in (1, 3, 99):
+            with self.subTest(version=version):
+                self.path.unlink(missing_ok=True)
+                self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
+                connection = sqlite3.connect(self.path)
+                connection.execute(f"PRAGMA user_version = {version}")
+                connection.close()
+                before = digest(self.path)
+                self.assertEqual([answer["error"]["code"] for answer in self.every_query().values()],
+                                 ["database_invalid"] * 5)
+                self.assertEqual(digest(self.path), before)
+
+    def test_the_first_schema_is_refused_whatever_version_the_file_states(self):
+        for version in (1, 3):
+            with self.subTest(version=version):
+                self.path.unlink(missing_ok=True)
+                connection = sqlite3.connect(self.path)
+                for statement in storage._SCHEMA_STATEMENTS:           # the schema of version 1
+                    connection.execute(statement)
+                connection.execute(f"PRAGMA user_version = {version}")
+                connection.close()
+                before = digest(self.path)
+                self.assertEqual([answer["error"]["code"] for answer in self.every_query().values()],
+                                 ["database_invalid"] * 5)
+                self.assertEqual(digest(self.path), before)
+
+    def test_the_connection_is_closed_when_there_is_no_database_to_read(self):
+        made, connecting = [], api.sqlite3.connect
+
+        def keeping(*given, **named):
+            made.append((given[0], connecting(*given, **named)))
+            return made[-1][1]
+
+        self.path.write_bytes(b"")                                           # never initialized
+        with mock.patch.object(api.sqlite3, "connect", side_effect=keeping):
+            self.assertEqual(self.every_query()["price"]["error"]["code"], "no_data")
+        self.path.write_bytes(b"this is not a database, " * 64)              # cannot be opened
+        with mock.patch.object(api.sqlite3, "connect", side_effect=keeping):
+            self.assertEqual(self.every_query()["price"]["error"]["code"], "database_invalid")
+        self.path.unlink()
+        connection = storage.open_database(self.path)
+        connection.execute("CREATE TABLE extra (x)")                         # a schema the storage refuses
+        connection.close()
+        with mock.patch.object(api.sqlite3, "connect", side_effect=keeping):
+            self.assertEqual(self.every_query()["price"]["error"]["code"], "database_invalid")
+        files = [connection for name, connection in made if name != ":memory:"]
+        self.assertEqual(len(files), 15)
+        for connection in files:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_the_schema_is_checked_as_the_storage_checks_it_with_foreign_keys_on(self):
+        self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
+        seen, reading, checking = [], api.read_offers, storage._verify_schema
+
+        def recording(connection, **named):
+            seen.append((connection.execute("PRAGMA foreign_keys").fetchone()[0], connection.row_factory))
+            return reading(connection, **named)
+
+        with mock.patch.object(api, "read_offers", side_effect=recording), \
+                mock.patch.object(storage, "_verify_schema", wraps=checking) as checked:
+            self.assertTrue(api.providers(self.path, now=T0)["ok"])
+        self.assertEqual(seen, [(1, sqlite3.Row)])
+        self.assertEqual([call.args[1] for call in checked.call_args_list], [storage.SCHEMA_VERSION])
 
     def test_an_initialized_database_without_snapshots_is_unavailable_and_unchanged(self):
         storage.open_database(self.path).close()
@@ -342,13 +463,13 @@ class ProvidersTests(ApiCase):
 
     def test_the_connection_is_closed_after_the_answer(self):
         self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
-        opened, opening = [], storage.open_database
+        opened, opening = [], api._open_existing
 
         def recording(path):
             opened.append(opening(path))
             return opened[-1]
 
-        with mock.patch.object(storage, "open_database", side_effect=recording):
+        with mock.patch.object(api, "_open_existing", side_effect=recording):
             good = api.providers(self.path, now=T0)
             refused = api.providers(self.path, now=T0 - HOUR)
         self.assertEqual((good["ok"], refused["error"]["code"], len(opened)), (True, "time_before_data", 2))
@@ -619,7 +740,7 @@ class PriceTests(ApiCase):
         self.openrouter((0, catalog(m=PAID, f=FREE)))
         self.cheaper_inference(0)
         before, names = digest(self.path), sorted(item.name for item in self.directory.iterdir())
-        seen, reading, opened, opening = [], api.read_offers, [], storage.open_database
+        seen, reading, opened, opening = [], api.read_offers, [], api._open_existing
 
         def recording(connection, **named):
             seen.append((connection.in_transaction, named["providers"]))
@@ -634,7 +755,7 @@ class PriceTests(ApiCase):
         writer.execute("BEGIN IMMEDIATE")                       # another process holds the write lock
         self.addCleanup(writer.rollback)
         with mock.patch.object(api, "read_offers", side_effect=recording), \
-                mock.patch.object(storage, "open_database", side_effect=keeping):
+                mock.patch.object(api, "_open_existing", side_effect=keeping):
             for text in ("m", "f", "zzz", "kept"):
                 self.assertTrue(api.price(text, self.path, now=T0 + HOUR)["ok"])
             self.assertEqual(api.price("m", self.path, now=T0 - HOUR)["error"]["code"], "time_before_data")
@@ -963,7 +1084,7 @@ class FreeTests(ApiCase):
         self.openrouter((0, catalog(m=FREE, went=FREE)), (1, catalog(m=FREE)))
         self.cheaper_inference(0)
         before, names = digest(self.path), sorted(item.name for item in self.directory.iterdir())
-        seen, reading, opened, opening = [], api.read_offers, [], storage.open_database
+        seen, reading, opened, opening = [], api.read_offers, [], api._open_existing
         listing, listed = storage.get_successful_snapshots, []
 
         def recording(connection, **named):
@@ -983,7 +1104,7 @@ class FreeTests(ApiCase):
         writer.execute("BEGIN IMMEDIATE")                       # another process holds the write lock
         self.addCleanup(writer.rollback)
         with mock.patch.object(api, "read_offers", side_effect=recording), \
-                mock.patch.object(storage, "open_database", side_effect=keeping), \
+                mock.patch.object(api, "_open_existing", side_effect=keeping), \
                 mock.patch.object(storage, "get_successful_snapshots", side_effect=snapshots):
             data = self.data(T0 + 2 * HOUR)
             self.assertEqual(api.free(self.path, now=T0 - HOUR)["error"]["code"], "time_before_data")
@@ -1447,7 +1568,7 @@ class DealsTests(ApiCase):
         self.openrouter((0, catalog(m=PAID, f=FREE)), (1, catalog(m=CHEAP, f=FREE)))
         self.cheaper_inference(0)
         before, names = digest(self.path), sorted(item.name for item in self.directory.iterdir())
-        seen, reading, opened, opening = [], api.read_offers, [], storage.open_database
+        seen, reading, opened, opening = [], api.read_offers, [], api._open_existing
 
         def recording(connection, **named):
             seen.append((connection.in_transaction, named["providers"]))
@@ -1462,7 +1583,7 @@ class DealsTests(ApiCase):
         writer.execute("BEGIN IMMEDIATE")                       # another process holds the write lock
         self.addCleanup(writer.rollback)
         with mock.patch.object(api, "read_offers", side_effect=recording), \
-                mock.patch.object(storage, "open_database", side_effect=keeping):
+                mock.patch.object(api, "_open_existing", side_effect=keeping):
             self.assertEqual([row["offering_id"] for row in self.data(T0 + 2 * HOUR)["rows"]], ["m"])
             self.assertEqual(api.deals(self.path, now=T0 - HOUR)["error"]["code"], "time_before_data")
         self.assertEqual((seen, len(opened)), ([(True, ("openrouter",))], 2))
@@ -1693,7 +1814,7 @@ class BoundaryTests(unittest.TestCase):
         tree = ast.parse(self.SOURCE.read_text(encoding="utf-8"))
         names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} \
             | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-        self.assertFalse(names & {"write_snapshot", "scan_openrouter", "run_scan", "HttpsTransport",
+        self.assertFalse(names & {"write_snapshot", "scan_openrouter", "run_scan", "HttpsTransport", "open_database",
                                   "acquisition", "commit", "executescript"})       # refresh is in refreshing.py
 
     def test_the_known_providers_are_the_two_stored_streams(self):
