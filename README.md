@@ -185,8 +185,48 @@ What this layer does not claim:
   state only list rates, so the report contains none of them for stored data.
 - It does not guarantee final charges, availability or free execution, and it
   does not choose, rank, recommend or route models.
-- The `/price`, `/free`, `/deals` and other commands above remain planned. No
-  command-line interface or Hermes plugin is delivered by this layer.
+- This layer itself delivers no command-line interface and no Hermes plugin.
+  The `mpw` command described next reads its report. The Hermes commands
+  (`/price`, `/free`, `/deals` and the others) remain planned.
+
+### The `mpw` command (candidate interface, `api_version` 0.1)
+
+`model_price_watcher.api` is the supported import surface, and the `mpw`
+command prints what its functions return. Both are provisional. After
+`pip install -e .` the command is `mpw`; without installing, it is
+`PYTHONPATH=src python3 -m model_price_watcher.cli`.
+
+```text
+mpw refresh            scan the OpenRouter catalog once and store the snapshot
+mpw price <text>       the list prices of the offering with exactly this id,
+                       or else the ids that contain the text
+mpw free               the offers that are free now, each with its warnings,
+                       and the free runs that ended in the last 30 days
+mpw deals              the deal candidates of the offers layer that have a
+                       reason to be listed
+mpw provider [<id>]    what is stored for each provider (also: mpw status)
+mpw discount           no supported source yet (also: mpw promo, mpw batch)
+```
+
+- On OpenRouter data today the only reason `deals` lists an offer for is a
+  price decrease observed in the last 30 days. It is never called a discount
+  or a promotion.
+- Options: `--json` and `--db PATH`. With `--json`, standard output is one JSON
+  envelope and one newline. Without it the same content is printed as plain
+  text, which is not a stable format.
+- The database is the one named by `--db`, else by the environment variable
+  `MPW_DB`, else `~/.model-price-watcher/mpw.sqlite3`. `refresh` is the only
+  command that uses the network or writes, and it runs only when asked. Every
+  other command is offline and never creates or changes a database.
+- Prices are shown only from data observed less than 24 hours ago. With older
+  data the lists are empty, `price` shows no price, and the answer says
+  `stale`. Nothing is scanned on a schedule, so run `mpw refresh` again.
+- **The OpenRouter key.** `mpw refresh` needs your own OpenRouter API key in the
+  environment variable `OPENROUTER_API_KEY`, and reads it from nowhere else. The
+  key is sent to OpenRouter with the one catalog request, and to nowhere else.
+  It is never stored and never printed; the answer of `refresh` says only that
+  a key was sent (`key_sent`). Without a usable key, no request is made and
+  nothing is created. No other command reads the key.
 
 ### Database compatibility
 

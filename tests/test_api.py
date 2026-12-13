@@ -1680,7 +1680,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(self.imports(), {
             "__future__:annotations", "os", "sqlite3", "contextlib:contextmanager", "datetime:datetime",
             "datetime:timedelta", "datetime:timezone", "decimal:Decimal", "pathlib:Path",
-            "model_price_watcher:storage",
+            "model_price_watcher:refreshing", "model_price_watcher:storage",
             "model_price_watcher.offers.interpret:read_offers",
             "model_price_watcher.offers.model:CloseReason",
             "model_price_watcher.offers.model:FreeWarningCode",
@@ -1693,8 +1693,8 @@ class BoundaryTests(unittest.TestCase):
         tree = ast.parse(self.SOURCE.read_text(encoding="utf-8"))
         names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} \
             | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-        self.assertFalse(names & {"write_snapshot", "scan_openrouter", "run_scan", "HttpsTransport", "transport",
-                                  "acquisition", "commit", "executescript"})
+        self.assertFalse(names & {"write_snapshot", "scan_openrouter", "run_scan", "HttpsTransport",
+                                  "acquisition", "commit", "executescript"})       # refresh is in refreshing.py
 
     def test_the_known_providers_are_the_two_stored_streams(self):
         self.assertEqual(api.KNOWN_PROVIDERS, (legacy.STREAM_ID, "openrouter"))

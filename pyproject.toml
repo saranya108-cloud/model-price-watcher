@@ -5,5 +5,8 @@ description = "Offline catalog price normalization"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+mpw = "model_price_watcher.cli:entry"
+
 [tool.setuptools.packages.find]
 where = ["src"]

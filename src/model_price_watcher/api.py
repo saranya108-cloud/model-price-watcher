@@ -1,4 +1,4 @@
-"""The candidate interface of Model Price Watcher (Phase B, units B1 to B4): ``api_version`` 0.1.
+"""The candidate interface of Model Price Watcher (Phase B, units B1 to B5): ``api_version`` 0.1.
 
 This is the only supported import surface. Every function returns one envelope, a dict made only of
 JSON types, and never raises:
@@ -8,9 +8,10 @@ JSON types, and never raises:
 
 Unit B1 holds the envelope, the error answers, the database path, ``providers``, ``provider`` and the
 three commands that have no supported source yet. Unit B2 adds the offer row and ``price``. Unit B3
-adds ``free`` and its list of free runs that ended. Unit B4 adds ``deals``. A query never creates or
-changes a database. It is the one production module outside ``offers/`` that imports ``offers`` (matrix
-row GB-3 as amended for Phase B).
+adds ``free`` and its list of free runs that ended. Unit B4 adds ``deals``. Unit B5 adds ``refresh``,
+the only function that uses the network or writes, and the answer to a command line that cannot be
+read. A query never creates or changes a database. It is the one production module outside ``offers/``
+that imports ``offers`` (matrix row GB-3 as amended for Phase B).
 
 Every fact about an offer comes from the report of ``offers.interpret.read_offers``. This module adds
 no pricing rule: it selects, orders and labels records that report already holds.
@@ -25,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from model_price_watcher import storage
+from model_price_watcher import refreshing, storage
 from model_price_watcher.offers.interpret import read_offers
 from model_price_watcher.offers.model import (
     CloseReason, FreeWarningCode, FreshnessState, Presence, TimeRestrictionKind,
@@ -469,3 +470,41 @@ def deals(database: str | os.PathLike | None = None, now: datetime | None = None
             rows.sort(key=lambda row: (row["offering_id"], row["offer_id"]))
             return {"rows": rows, "not_listed": counts, "coverage": view.coverage}
     return _answer("deals", now, body)
+
+
+# ---------------------------------------------------------------------------
+# ``refresh`` (interface spec section 9) and a command line that cannot be read (section 10).
+
+def refresh(database: str | os.PathLike | None = None, *, transport=None, clock=None) -> dict:
+    """Scan OpenRouter once and store the snapshot. The key is read from ``OPENROUTER_API_KEY`` only; the
+    answer says that it was sent, never what it is. ``transport`` and ``clock`` are for tests."""
+    def body(moment: datetime) -> dict:
+        try:
+            result = refreshing.openrouter(database_path(database), transport=transport, clock=clock)
+        except refreshing.KeyMissing:
+            raise _Refusal("credential_missing", f"{refreshing.KEY_VARIABLE} is not set to a usable key; "
+                           "no request was made and nothing was opened or created",
+                           remedy=f"set {refreshing.KEY_VARIABLE} to your OpenRouter API key") from None
+        except refreshing.ScanFailed as failure:
+            raise _Refusal("refresh_failed", f"the OpenRouter scan failed: {failure.reason}; a request was "
+                           f"attempted with the key of {refreshing.KEY_VARIABLE}; stored history is untouched",
+                           provider=OPENROUTER, retryable=True) from None
+        except refreshing.Unopenable as failure:
+            raise _Refusal("database_invalid", f"the database cannot be opened: {failure}") from None
+        return {"providers": [{"provider": OPENROUTER, "result": "ok", "snapshot_id": result.snapshot.id,
+                               "observation_count": result.observation_count,
+                               "completed_at": time_text(result.snapshot.completed_at), "key_sent": True}]}
+    try:
+        now = None if clock is None else clock()           # the time of the answer: the clock's first reading
+    except Exception as failure:
+        def body(moment: datetime, failure=failure) -> dict:
+            raise failure
+        now = None
+    return _answer("refresh", now, body)
+
+
+def unreadable(message: str, now: datetime | None = None) -> dict:
+    """The answer to a command line that cannot be read: ``invalid_argument``, for the command ``mpw``."""
+    def body(moment: datetime) -> dict:
+        raise _Refusal("invalid_argument", message)
+    return _answer("mpw", now, body)
