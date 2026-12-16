@@ -68,7 +68,7 @@ def _mpw_help() -> str:
     return "\n".join([
         "Model Price Watcher (`/mpw`) commands:",
         "- `/mpw status` — provider states, snapshot counts, and OPENROUTER_API_KEY check",
-        "- `/mpw refresh` — fetch the latest OpenRouter /api/v1/models snapshot",
+        "- `/mpw refresh` — verify OPENROUTER_API_KEY via /api/v1/key and fetch /api/v1/models",
         "- `/mpw key` — check offline whether OPENROUTER_API_KEY is configured",
         "- `/mpw help` — show this command reference",
         "",

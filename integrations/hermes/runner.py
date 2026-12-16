@@ -26,10 +26,10 @@ OFFLINE_COMMANDS = frozenset(
 )
 OPENROUTER_DISCLAIMER = (
     "Disclaimer: OpenRouter does not allow web scraping. Model Price Watcher never scrapes web pages; "
-    "on refresh it makes one authenticated request to OpenRouter's official /api/v1/models catalog "
-    "endpoint using your own OPENROUTER_API_KEY. The plugin checks for OPENROUTER_API_KEY "
-    "automatically in your Hermes environment, sends it only to OpenRouter for that single request, "
-    "and never stores, logs, or displays your key."
+    "on refresh it verifies your OPENROUTER_API_KEY against OpenRouter's /api/v1/key endpoint and "
+    "fetches /api/v1/models in one authenticated session, and never stores, logs, or displays your key. "
+    "Note: OpenRouter filters /api/v1/models per account, so catalog counts reflect your account's "
+    "visible offerings."
 )
 
 
@@ -102,7 +102,8 @@ def check_key_status(
         "disclaimer": OPENROUTER_DISCLAIMER,
         "remedy": None if configured else (
             f"Set your own {KEY_VARIABLE} in ~/.hermes/.env "
-            "(or your active Hermes profile environment)."
+            "(ensure the line is uncommented — lines starting with '#' are ignored; "
+            "never paste your key into chat)."
         ),
     }
 
@@ -247,7 +248,11 @@ def run_mpw(
                     f"{KEY_VARIABLE} is not set to a usable key in your Hermes environment; "
                     "no request was made and nothing was opened or created."
                 ),
-                remedy=f"Set your own {KEY_VARIABLE} in ~/.hermes/.env (never paste your key into chat).",
+                remedy=(
+                    f"Set your own {KEY_VARIABLE} in ~/.hermes/.env "
+                    "(ensure the line is uncommented — lines starting with '#' are ignored; "
+                    "never paste your key into chat)."
+                ),
                 retryable=False,
                 refresh_meta=True,
             )

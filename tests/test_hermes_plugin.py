@@ -184,7 +184,7 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         manifest = _parse_simple_plugin_yaml(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "model-price-watcher")
-        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["version"], "0.1.1")
         self.assertEqual(manifest["manifest_version"], 2)
         self.assertEqual(manifest["api_version"], 1)
         self.assertEqual(manifest["license"], "MIT")
@@ -203,6 +203,7 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
         self.assertIs(req[0]["secret"], True)
         self.assertEqual(req[0]["url"], "https://openrouter.ai/keys")
         self.assertIn("does not allow scraping", req[0]["description"])
+        self.assertIn("/api/v1/key", req[0]["description"])
         self.assertIn("/api/v1/models", req[0]["description"])
 
         db_cfg = manifest["config_schema"]["db_path"]
@@ -214,7 +215,12 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
         after_install = (ROOT / "after-install.md").read_text(encoding="utf-8")
         for needle in (
             "does not allow web scraping",
+            "/api/v1/key",
             "/api/v1/models",
+            "credential_invalid",
+            "Per-account catalog filtering",
+            "uncommented",
+            "at least 2 snapshots",
             "OPENROUTER_API_KEY",
             "~/.hermes/.env",
             "never stores it in SQLite",
@@ -247,6 +253,11 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
             "observed_price_decrease",
             "mpw_refresh",
             "does not allow web scraping",
+            "/api/v1/key",
+            "credential_invalid",
+            "per-account catalog filtering",
+            "uncommented",
+            "at least 2 snapshots",
             "~/.hermes/.env",
             "MEMORY.md",
         ):
@@ -300,6 +311,7 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
     def test_plugin_guard_clean_scan_no_secret_shaped_literals(self):
         """Ensure Phase C files contain no sk-* or hardcoded_secret-shaped literals that trigger caution."""
         targets = [
+            ROOT / "README.md",
             ROOT / "plugin.yaml",
             ROOT / "after-install.md",
             ROOT / "__init__.py",
@@ -1011,6 +1023,7 @@ class FormattingEdgeCasesTests(unittest.TestCase):
                         "observation_count": 300,
                         "completed_at": "2026-11-01T12:00:03Z",
                         "key_sent": True,
+                        "key_verified": True,
                     }
                 ]
             },
@@ -1020,8 +1033,32 @@ class FormattingEdgeCasesTests(unittest.TestCase):
         self.assertIn("snapshot_id: 7", refresh_text)
         self.assertIn("observation_count: 300", refresh_text)
         self.assertIn("key_checked: yes", refresh_text)
+        self.assertIn("key_verified: yes", refresh_text)
         self.assertIn("key_sent: yes", refresh_text)
+        self.assertLess(refresh_text.index("key_checked: yes"), refresh_text.index("key_verified: yes"))
+        self.assertLess(refresh_text.index("key_verified: yes"), refresh_text.index("key_sent: yes"))
         self.assertIn(hermes_runner.OPENROUTER_DISCLAIMER, refresh_text)
+
+        refresh_invalid = {
+            "api_version": "0.1",
+            "ok": False,
+            "command": "refresh",
+            "generated_at": "2026-11-01T12:00:00Z",
+            "key_checked": True,
+            "key_configured": True,
+            "disclaimer": hermes_runner.OPENROUTER_DISCLAIMER,
+            "error": {
+                "code": "credential_invalid",
+                "provider": "openrouter",
+                "message": "OPENROUTER_API_KEY was rejected by OpenRouter (HTTP 401); no catalog snapshot was stored",
+                "remedy": "set OPENROUTER_API_KEY to a valid, active OpenRouter API key",
+                "retryable": False,
+            },
+        }
+        invalid_text = hermes_formatting.format_refresh(refresh_invalid)
+        self.assertIn("Error (credential_invalid) [openrouter]", invalid_text)
+        self.assertIn("Remedy: set OPENROUTER_API_KEY to a valid, active OpenRouter API key", invalid_text)
+        self.assertIn(hermes_runner.OPENROUTER_DISCLAIMER, invalid_text)
 
         prov_stale = {
             "api_version": "0.1",
@@ -1046,6 +1083,78 @@ class FormattingEdgeCasesTests(unittest.TestCase):
         )
         self.assertIn("stale >24h; run /mpw refresh", prov_text)
         self.assertIn("configured: no", prov_text)
+
+    def test_v011_polish_notes_disclaimers_and_empty_deals_explanation(self):
+        self.assertIn("/api/v1/key", hermes_runner.OPENROUTER_DISCLAIMER)
+        self.assertIn("/api/v1/models", hermes_runner.OPENROUTER_DISCLAIMER)
+        self.assertIn("filters /api/v1/models per account", hermes_runner.OPENROUTER_DISCLAIMER)
+
+        missing_status = hermes_runner.check_key_status(secret_getter=lambda _: None)
+        self.assertTrue(missing_status["ok"])
+        self.assertFalse(missing_status["key_configured"])
+        self.assertIn("uncommented", missing_status["remedy"])
+        self.assertIn("#", missing_status["remedy"])
+
+        with mock.patch.object(hermes_runner.subprocess, "run", side_effect=AssertionError("must not spawn")):
+            missing_refresh = hermes_runner.run_mpw(["refresh"], secret_getter=lambda _: "")
+        self.assertIn("uncommented", missing_refresh["error"]["remedy"])
+        self.assertIn("#", missing_refresh["error"]["remedy"])
+
+        empty_deals = {
+            "api_version": "0.1",
+            "ok": True,
+            "command": "deals",
+            "generated_at": "2026-11-01T12:00:00Z",
+            "data": {
+                "rows": [],
+                "not_listed": {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0},
+                "coverage": {"openrouter": {"state": "supported", "last_successful_refresh": "2026-11-01T12:00:00Z"}},
+            },
+        }
+        empty_text = hermes_formatting.format_deals(empty_deals)
+        self.assertIn(
+            "No qualifying entries or recent observed price decreases "
+            "(detecting a price decrease requires at least 2 snapshots taken at different times "
+            "with a rate drop between them).",
+            empty_text,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            single_db = Path(tmp) / "single.sqlite3"
+            _populate_openrouter_db(single_db, (datetime.now(timezone.utc) - timedelta(hours=1), {"m": PAID}))
+            ctx = MockPluginContext(db_path=str(single_db))
+            register(ctx)
+
+            single_deals = json.loads(ctx.tools["mpw_deals"]["handler"]({}))
+            self.assertTrue(single_deals["ok"])
+            self.assertEqual(single_deals["data"]["rows"], [])
+            self.assertEqual(
+                single_deals["data"]["note"],
+                "No qualifying entries or recent observed price decreases yet; "
+                "detecting a price decrease requires at least 2 snapshots with a rate drop between them.",
+            )
+
+            single_cmd_text = ctx.commands["deals"]["handler"]("")
+            self.assertIn("at least 2 snapshots taken at different times with a rate drop between them",
+                          single_cmd_text)
+
+            two_db = Path(tmp) / "two.sqlite3"
+            now = datetime.now(timezone.utc)
+            _populate_openrouter_db(
+                two_db,
+                (now - timedelta(hours=3), {"m": PAID}),
+                (now - timedelta(hours=1), {"m": CHEAP}),
+            )
+            ctx_two = MockPluginContext(db_path=str(two_db))
+            register(ctx_two)
+            nonempty_deals = json.loads(ctx_two.tools["mpw_deals"]["handler"]({}))
+            self.assertTrue(nonempty_deals["ok"])
+            self.assertEqual(len(nonempty_deals["data"]["rows"]), 1)
+            self.assertEqual(
+                nonempty_deals["data"]["note"],
+                "Observed price decreases are factual catalog rate drops over the last 30 days, "
+                "never called discounts or promotions.",
+            )
 
 
 if __name__ == "__main__":

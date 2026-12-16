@@ -493,6 +493,11 @@ def refresh(database: str | os.PathLike | None = None, *, transport=None, clock=
             raise _Refusal("credential_missing", f"{refreshing.KEY_VARIABLE} is not set to a usable key; "
                            "no request was made and nothing was opened or created",
                            remedy=f"set {refreshing.KEY_VARIABLE} to your OpenRouter API key") from None
+        except refreshing.KeyRejected as failure:
+            raise _Refusal("credential_invalid", f"{refreshing.KEY_VARIABLE} was rejected by OpenRouter "
+                           f"(HTTP {failure.status}); no catalog snapshot was stored",
+                           remedy=f"set {refreshing.KEY_VARIABLE} to a valid, active OpenRouter API key",
+                           provider=OPENROUTER, retryable=False) from None
         except refreshing.ScanFailed as failure:
             raise _Refusal("refresh_failed", f"the OpenRouter scan failed: {failure.reason}; a request was "
                            f"attempted with the key of {refreshing.KEY_VARIABLE}; stored history is untouched",
@@ -501,7 +506,8 @@ def refresh(database: str | os.PathLike | None = None, *, transport=None, clock=
             raise _Refusal("database_invalid", f"the database cannot be opened: {failure}") from None
         return {"providers": [{"provider": OPENROUTER, "result": "ok", "snapshot_id": result.snapshot.id,
                                "observation_count": result.observation_count,
-                               "completed_at": time_text(result.snapshot.completed_at), "key_sent": True}]}
+                               "completed_at": time_text(result.snapshot.completed_at), "key_sent": True,
+                               "key_verified": True}]}
     try:
         now = None if clock is None else clock()           # the time of the answer: the clock's first reading
     except Exception as failure:

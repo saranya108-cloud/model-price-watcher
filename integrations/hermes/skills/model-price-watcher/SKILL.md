@@ -24,14 +24,17 @@ Use the `mpw_*` tools for **factual catalog pricing lookup only**.
      - `stated_end` (explicitly `"none stated"` when `null`/`None`)
    - Always state clearly that **published catalog prices as observed and a FREE assessment are not a guarantee of free execution or final charges**.
 
-3. **Strict terminology for `deals` (`observed_price_decrease`):**
+3. **Strict terminology and first-run behavior for `deals` (`observed_price_decrease`):**
    - **NEVER** call an `observed_price_decrease` a `"discount"` or `"promotion"`. Always describe it strictly as an **observed price decrease**, citing its `observed_at` timestamp and changed dimensions (`previous` -> `current`).
    - If a deal row (for example, a model whose price dropped to zero) includes a `free` assessment or `unresolved_programs`, always disclose those warnings right beside the deal.
+   - `deals` requires at least 2 snapshots with an observed price drop between them, so a newly initialized 1-snapshot database returns 0 rows by design; explain this clearly when `/deals` or `mpw_deals` returns 0 rows on a 1-snapshot database.
 
-4. **OpenRouter No-Scraping & `OPENROUTER_API_KEY` rules:**
+4. **OpenRouter No-Scraping, Key Verification, & `OPENROUTER_API_KEY` rules:**
    - When running or explaining `mpw_refresh`, **always** include this disclaimer:
-     OpenRouter does not allow web scraping. Model Price Watcher never scrapes web pages; on refresh it makes one authenticated request to OpenRouter's official `/api/v1/models` catalog endpoint using the user's own `OPENROUTER_API_KEY`. The plugin checks for `OPENROUTER_API_KEY` automatically in the Hermes environment, sends it only to OpenRouter for that single request, and never stores, logs, or displays the key.
-   - **NEVER ask the user to paste their API key into chat.** If `OPENROUTER_API_KEY` is missing or unscoped, instruct the user to configure `OPENROUTER_API_KEY` in `~/.hermes/.env` (or their active Hermes profile environment).
+     OpenRouter does not allow web scraping. Model Price Watcher never scrapes web pages; on refresh it verifies your `OPENROUTER_API_KEY` against OpenRouter's `/api/v1/key` endpoint and fetches `/api/v1/models` in one authenticated session, and never stores, logs, or displays your key. Note: OpenRouter filters `/api/v1/models` per account, so catalog counts reflect your account's visible offerings.
+   - Pre-flight key verification against `/api/v1/key` returns `credential_invalid` on HTTP 401/403 so invalid keys cannot silently store an unauthenticated fallback catalog.
+   - Because OpenRouter applies per-account catalog filtering (such as account privacy/provider settings), switching keys or accounts changes how many models `/api/v1/models` returns and the observed catalog universe.
+   - **NEVER ask the user to paste their API key into chat.** If `OPENROUTER_API_KEY` is missing or unscoped, instruct the user to configure `OPENROUTER_API_KEY` in `~/.hermes/.env` (ensuring `OPENROUTER_API_KEY=<your-openrouter-key>` is **uncommented**, with no leading `#`) or in their active Hermes profile environment.
 
 5. **Memory hygiene:**
    - **NEVER** copy raw pricing catalogs, model lists, or snapshot price tables into `MEMORY.md` or persistent memory.

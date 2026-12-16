@@ -191,9 +191,11 @@ What this layer does not claim:
 ### The `mpw` command (candidate interface, `api_version` 0.1)
 
 `model_price_watcher.api` is the supported import surface, and the `mpw`
-command prints what its functions return. Both are provisional. After
+command prints what its functions return. Both are provisional. **Requires
+Python 3.11 or newer** (use `python3.11` explicitly on systems where
+`python3` points to an older release such as macOS system Python 3.9). After
 `pip install -e .` the command is `mpw`; without installing, it is
-`PYTHONPATH=src python3 -m model_price_watcher.cli`.
+`PYTHONPATH=src python3.11 -m model_price_watcher.cli`.
 
 ```text
 mpw refresh            scan the OpenRouter catalog once and, if the scan
@@ -214,8 +216,9 @@ mpw discount           no supported source yet (also: mpw promo, mpw batch)
 - These are published prices as they were observed. A free assessment is not
   a guarantee of free execution.
 - On OpenRouter data today the only reason `deals` lists an offer for is a
-  price decrease observed in the last 30 days. It is never called a discount
-  or a promotion.
+  price decrease observed in the last 30 days between stored snapshots, so a
+  database with one snapshot lists none. It is never called a discount or a
+  promotion.
 - Options: `--json` and `--db PATH`. With `--json`, standard output is one JSON
   envelope and one newline. Without it, an answer is printed as indented plain
   text, which is not a stable format, and a command line that cannot be read
@@ -230,11 +233,17 @@ mpw discount           no supported source yet (also: mpw promo, mpw batch)
   `free` and `deals` list nothing and the answer says `stale`. Nothing is
   scanned on a schedule, so run `mpw refresh` again.
 - **The OpenRouter key.** `mpw refresh` needs your own OpenRouter API key in the
-  environment variable `OPENROUTER_API_KEY`, and reads it from nowhere else. The
-  key is sent to OpenRouter with the one catalog request, and to nowhere else.
-  It is never stored and never printed; the answer of `refresh` says only that
-  a key was sent (`key_sent`). Without a usable key, no request is made and
-  nothing is created. No other command reads the key.
+  environment variable `OPENROUTER_API_KEY`, and reads it from nowhere else. On
+  `refresh`, it first verifies `OPENROUTER_API_KEY` against
+  `https://openrouter.ai/api/v1/key` (`key_verified`) before reading
+  `/api/v1/models` (`key_sent`), sending the key to OpenRouter and to nowhere
+  else. If `/api/v1/key` rejects the key with HTTP 401 or 403, `refresh` refuses
+  with `credential_invalid` without storing a snapshot. OpenRouter filters
+  `/api/v1/models` per authenticated account, so catalog counts reflect the
+  offerings visible to that key. The key is never stored and never printed; the
+  answer of `refresh` reports only `key_sent` and `key_verified`. Without a
+  usable key, no request is made and nothing is created. No other command reads
+  the key.
 
 ### Database compatibility
 
@@ -251,10 +260,11 @@ If rollback fails, the original exception retains the rollback failure as
 context; discard and reopen the indeterminate connection rather than reuse it.
 
 Migration tests use disposable fixtures. Existing user data is not migrated as
-part of installation or validation. Run the offline suite from the repository:
+part of installation or validation. Run the offline suite from the repository
+(requires Python 3.11 or newer):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3.11 -m unittest discover -s tests -v
 ```
 
 ### Planned coverage
@@ -388,7 +398,19 @@ The initial local datastore is expected to use SQLite.
 
 ## Hermes integration
 
-Model Price Watcher is being designed with Hermes Agent integration in mind.
+### Implemented Hermes Agent v2 plugin
+
+The repository includes a Hermes Agent v2 plugin (`plugin.yaml`,
+`integrations/hermes/`) providing the `model_price_watcher` toolset
+(`mpw_status`, `mpw_price`, `mpw_free`, `mpw_deals`, `mpw_refresh`) and slash
+commands (`/mpw`, `/price`, `/free`, `/deals`, `/provider`, `/discount`,
+`/promo`, `/batch`). The plugin executes `mpw --json` as an isolated subprocess
+and checks `OPENROUTER_API_KEY` via `agent.secret_scope` (or `os.environ` when
+`agent.secret_scope` is absent) without storing or displaying the key.
+
+### Planned cross-provider design
+
+Beyond the implemented v2 plugin, Model Price Watcher is being designed with broader Hermes Agent integration in mind.
 
 A Hermes plugin could expose tools such as:
 

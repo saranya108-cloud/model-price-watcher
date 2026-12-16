@@ -1,5 +1,5 @@
 name: model-price-watcher
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -12,7 +12,7 @@ tags:
   - cost-tracking
 requires_env:
   - name: OPENROUTER_API_KEY
-    description: "Your own OpenRouter API key for catalog refreshes. OpenRouter does not allow scraping; MPW makes one authenticated API request to /api/v1/models on refresh and never stores or displays your key."
+    description: "Your own OpenRouter API key for catalog refreshes. OpenRouter does not allow scraping; MPW verifies your key via /api/v1/key and fetches /api/v1/models in one authenticated session on refresh, and never stores or displays your key."
     url: "https://openrouter.ai/keys"
     secret: true
 provides_tools:

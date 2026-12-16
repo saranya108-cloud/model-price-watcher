@@ -110,9 +110,10 @@ MPW_DEALS_SCHEMA: dict[str, Any] = {
 MPW_REFRESH_SCHEMA: dict[str, Any] = {
     "name": "mpw_refresh",
     "description": (
-        "Refresh the local MPW SQLite database from OpenRouter's official /api/v1/models catalog "
-        "endpoint using OPENROUTER_API_KEY from the Hermes environment. OpenRouter does not allow "
-        "scraping; MPW never scrapes web pages and never stores, logs, or displays your API key."
+        "Verify OPENROUTER_API_KEY against OpenRouter's /api/v1/key endpoint and refresh the local "
+        "MPW SQLite database from /api/v1/models using OPENROUTER_API_KEY from the Hermes "
+        "environment. OpenRouter does not allow scraping; MPW never scrapes web pages and never "
+        "stores, logs, or displays your API key."
     ),
     "parameters": {
         "type": "object",

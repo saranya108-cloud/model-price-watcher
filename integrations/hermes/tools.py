@@ -166,6 +166,16 @@ def build_tool_handlers(
                 if filter_text is not None:
                     data["filter"] = filter_text
                     data["matched_rows"] = len(matched_rows)
+                if not data["rows"]:
+                    data["note"] = (
+                        "No qualifying entries or recent observed price decreases yet; "
+                        "detecting a price decrease requires at least 2 snapshots with a rate drop between them."
+                    )
+                else:
+                    data["note"] = (
+                        "Observed price decreases are factual catalog rate drops over the last 30 days, "
+                        "never called discounts or promotions."
+                    )
             return _dumps(envelope)
         except Exception as exc:
             return _dumps(_invalid_argument("deals", f"unexpected error: {type(exc).__name__}"))

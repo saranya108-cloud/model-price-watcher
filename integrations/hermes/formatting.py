@@ -322,7 +322,11 @@ def format_deals(envelope: dict[str, Any]) -> str:
                     lines.extend(_format_free_lines(free_block, indent="  "))
             lines.extend(_format_unresolved_programs(row.get("unresolved_programs"), indent="  "))
     elif cov_state != "stale":
-        lines.append("No qualifying entries or recent observed price decreases.")
+        lines.append(
+            "No qualifying entries or recent observed price decreases "
+            "(detecting a price decrease requires at least 2 snapshots taken at different times "
+            "with a rate drop between them)."
+        )
 
     not_listed = data.get("not_listed") or {}
     nonzero = [
@@ -433,6 +437,7 @@ def format_refresh(envelope: dict[str, Any]) -> str:
         lines.append(f"- observation_count: {entry.get('observation_count')}")
         lines.append(f"- completed_at: {entry.get('completed_at')}")
         lines.append(f"- key_checked: {'yes' if envelope.get('key_checked', True) else 'no'}")
+        lines.append(f"- key_verified: {'yes' if entry.get('key_verified') else 'no'}")
         lines.append(f"- key_sent: {'yes' if entry.get('key_sent') else 'no'}")
     lines.append("")
     lines.append(disclaimer)

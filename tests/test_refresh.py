@@ -44,6 +44,21 @@ class Transport:
         return HttpResponse(self.status, self.content, (("Content-Type", "application/json"),))
 
 
+class SequenceTransport:
+    def __init__(self, *responses):
+        self.responses, self.calls = list(responses), []
+
+    def get(self, url, **named):
+        self.calls.append((url, named))
+        item = self.responses[len(self.calls) - 1]
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, tuple):
+            status, content = item
+            return HttpResponse(status, content, (("Content-Type", "application/json"),))
+        return item
+
+
 class Clock:
     """Reads T0 plus ``hours``, one second later at each reading."""
 
@@ -78,18 +93,32 @@ class RefreshCase(unittest.TestCase):
 
 
 class RefreshTests(RefreshCase):
-    def test_the_whole_answer_and_the_one_request(self):
+    def test_the_whole_answer_and_the_two_requests(self):
         answer, transport = self.refresh(body(m=PAID, f=FREE))
         self.assertEqual(answer, {
             "api_version": "0.1", "ok": True, "command": "refresh", "generated_at": "2026-11-01T12:00:00Z",
             "data": {"providers": [{"provider": "openrouter", "result": "ok", "snapshot_id": 1,
                                     "observation_count": 2, "completed_at": "2026-11-01T12:00:03Z",
-                                    "key_sent": True}]}})
+                                    "key_sent": True, "key_verified": True}]}})
         self.assertEqual(json.loads(json.dumps(answer)), answer)
-        self.assertEqual(transport.calls, [("https://openrouter.ai/api/v1/models?output_modalities=all", {
-            "headers": {"Authorization": "Bearer " + KEY, "Accept": "application/json",
-                        "Accept-Encoding": "identity"},
-            "timeout_seconds": 30.0, "max_response_bytes": 16 * 1024 * 1024})])
+        expected_headers = {"Authorization": "Bearer " + KEY, "Accept": "application/json",
+                            "Accept-Encoding": "identity"}
+        self.assertEqual(transport.calls, [
+            ("https://openrouter.ai/api/v1/key", {
+                "headers": expected_headers, "timeout_seconds": 15.0, "max_response_bytes": 65536}),
+            ("https://openrouter.ai/api/v1/models?output_modalities=all", {
+                "headers": expected_headers, "timeout_seconds": 30.0, "max_response_bytes": 16 * 1024 * 1024}),
+        ])
+
+    def test_key_check_payload_is_discarded_and_never_stored_or_returned(self):
+        key_info = json.dumps({"data": {"label": "sk-or-v1-masked", "usage": 12.5, "limit": 100}}).encode()
+        answer, transport = self.refresh(transport=SequenceTransport((200, key_info), (200, body(m=PAID))))
+        self.assertTrue(answer["ok"], answer)
+        self.assertIs(answer["data"]["providers"][0]["key_verified"], True)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertNotIn("sk-or-v1-masked", json.dumps(answer))
+        self.assertNotIn("12.5", json.dumps(answer))
+        self.assertNotIn(b"sk-or-v1-masked", self.path.read_bytes())
 
     def test_what_refresh_stores_is_what_the_queries_answer_from(self):
         self.refresh(body(m=PAID, f=FREE))
@@ -140,13 +169,15 @@ class RefreshTests(RefreshCase):
         os.environ["OPENROUTER_API_KEY"] = " " + KEY + " "
         answer, transport = self.refresh(body(m=PAID))
         self.assertTrue(answer["ok"], answer)
-        self.assertEqual(transport.calls[0][1]["headers"]["Authorization"], "Bearer  " + KEY + " ")
+        self.assertEqual([call[1]["headers"]["Authorization"] for call in transport.calls],
+                         ["Bearer  " + KEY + " ", "Bearer  " + KEY + " "])
 
     def test_the_key_is_read_from_the_environment_alone_at_the_time_of_the_call(self):
         self.assertEqual(refreshing.KEY_VARIABLE, "OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = "sk-or-second"
         _, transport = self.refresh(body(m=PAID))
-        self.assertEqual(transport.calls[0][1]["headers"]["Authorization"], "Bearer sk-or-second")
+        self.assertEqual([call[1]["headers"]["Authorization"] for call in transport.calls],
+                         ["Bearer sk-or-second", "Bearer sk-or-second"])
         tree = ast.parse(Path(refreshing.__file__).read_text(encoding="utf-8"))
         names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} \
             | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
@@ -168,25 +199,86 @@ class RefreshTests(RefreshCase):
                          [True, "refresh_failed", "refresh_failed", "credential_missing"])
 
     def test_a_response_that_repeats_the_key_is_refused_and_not_stored(self):
+        key_echo = json.dumps({"data": {"label": KEY}}).encode()
+        answer_key, transport_key = self.refresh(key_echo)
+        self.assertEqual((answer_key["error"]["code"], answer_key["error"]["message"].split(";")[0],
+                          len(transport_key.calls)),
+                         ("refresh_failed", "the OpenRouter scan failed: credential_exposure", 1))
+        self.assertNotIn(KEY.encode(), self.path.read_bytes())
+        self.assertNotIn(KEY, json.dumps(answer_key))
+
         echoed = json.dumps({"data": [{"id": KEY, "pricing": {"prompt": "0", "completion": "0"}}],
                              "total_count": 1, "links": {}}).encode()
-        answer, _ = self.refresh(echoed)
-        self.assertEqual((answer["error"]["code"], answer["error"]["message"].split(";")[0]),
-                         ("refresh_failed", "the OpenRouter scan failed: credential_exposure"))
+        answer_models, transport_models = self.refresh(
+            transport=SequenceTransport((200, b'{"data": {}}'), (200, echoed)), hours=1)
+        self.assertEqual((answer_models["error"]["code"], answer_models["error"]["message"].split(";")[0],
+                          len(transport_models.calls)),
+                         ("refresh_failed", "the OpenRouter scan failed: credential_exposure", 2))
         self.assertNotIn(KEY.encode(), self.path.read_bytes())
-        self.assertNotIn(KEY, json.dumps(answer))
+        self.assertNotIn(KEY, json.dumps(answer_models))
 
-    def test_a_failed_scan_is_refresh_failed_with_the_acquisition_reason(self):
+    def test_a_rejected_key_at_key_check_is_credential_invalid_without_fetching_catalog(self):
+        self.refresh(body(m=PAID, f=FREE))
+        before = digest(self.path)
+        for status in (401, 403):
+            with self.subTest(status=status):
+                answer, transport = self.refresh(
+                    transport=Transport(b'{"error": {"message": "Invalid"}}', status=status), hours=2)
+                self.assertEqual(answer, {
+                    "api_version": "0.1", "ok": False, "command": "refresh",
+                    "generated_at": "2026-11-01T14:00:00Z",
+                    "error": {
+                        "code": "credential_invalid",
+                        "message": f"OPENROUTER_API_KEY was rejected by OpenRouter (HTTP {status}); "
+                                   "no catalog snapshot was stored",
+                        "remedy": "set OPENROUTER_API_KEY to a valid, active OpenRouter API key",
+                        "provider": "openrouter",
+                        "retryable": False,
+                    }})
+                self.assertEqual([call[0] for call in transport.calls], ["https://openrouter.ai/api/v1/key"])
+                self.assertEqual(digest(self.path), before)
+                self.assertNotIn(KEY, json.dumps(answer))
+
+    def test_a_failed_key_check_is_refresh_failed_without_fetching_catalog(self):
         for transport, reason in (
                 (Transport(error=TransportError("network_error")), "network_error"),
                 (Transport(error=TransportError("response_too_large")), "response_too_large"),
-                (Transport(body(m=PAID), status=401), "http_status (HTTP 401)"),
-                (Transport(body(m=PAID), status=503), "http_status (HTTP 503)"),
-                (Transport(b"{}"), "catalog_rejected"),
-                (Transport(body()), "empty_catalog"),
-                (Transport(bytes([255, 254])), "invalid_utf8")):
+                (Transport(b"{}", status=503), "http_status (HTTP 503)"),
+                (Transport(b"not json"), "invalid_response"),
+                (Transport(b"[]"), "invalid_response"),
+                (Transport(b"null"), "invalid_response"),
+                (Transport(bytes([255, 254])), "invalid_utf8"),
+                (Transport(b"{}" + b" " * 65535), "response_too_large"),
+                (SequenceTransport(HttpResponse(200, b"{}", (("Content-Type", "text/plain"),))),
+                 "unsupported_media_type"),
+                (SequenceTransport(HttpResponse(200, b"{}", (("Content-Type", "application/json"),
+                                                           ("Content-Encoding", "gzip")))),
+                 "unsupported_encoding"),
+                (SequenceTransport(HttpResponse(200, "not-bytes", (("Content-Type", "application/json"),))),
+                 "invalid_response"),
+                (SequenceTransport("not-http-response"), "invalid_response")):
             with self.subTest(reason=reason):
+                answer, used = self.refresh(transport=transport)
+                self.assertEqual(len(used.calls), 1)
+                self.assertEqual(answer, {
+                    "api_version": "0.1", "ok": False, "command": "refresh", "generated_at": "2026-11-01T12:00:00Z",
+                    "error": {"code": "refresh_failed", "retryable": True, "provider": "openrouter",
+                              "message": f"the OpenRouter scan failed: {reason}; a request was attempted with "
+                                         "the key of OPENROUTER_API_KEY; stored history is untouched"}})
+
+    def test_a_failed_scan_is_refresh_failed_with_the_acquisition_reason(self):
+        for second, reason in (
+                (TransportError("network_error"), "network_error"),
+                (TransportError("response_too_large"), "response_too_large"),
+                ((401, body(m=PAID)), "http_status (HTTP 401)"),
+                ((503, body(m=PAID)), "http_status (HTTP 503)"),
+                ((200, b"{}"), "catalog_rejected"),
+                ((200, body()), "empty_catalog"),
+                ((200, bytes([255, 254])), "invalid_utf8")):
+            with self.subTest(reason=reason):
+                transport = SequenceTransport((200, b'{"data": {}}'), second)
                 answer, _ = self.refresh(transport=transport)
+                self.assertEqual(len(transport.calls), 2)
                 self.assertEqual(answer, {
                     "api_version": "0.1", "ok": False, "command": "refresh", "generated_at": "2026-11-01T12:00:00Z",
                     "error": {"code": "refresh_failed", "retryable": True, "provider": "openrouter",
@@ -198,10 +290,15 @@ class RefreshTests(RefreshCase):
         before = digest(self.path)
         now = T0 + 2 * HOUR
         asked = json.dumps([api.price("m", self.path, now=now), api.free(self.path, now=now)], sort_keys=True)
-        for transport in (Transport(error=TransportError("network_error")), Transport(b"{}"),
-                          Transport(body(m=CHEAP), status=500), Transport(body())):
+        for transport, code in (
+                (Transport(error=TransportError("network_error")), "refresh_failed"),
+                (Transport(b"{}", status=401), "credential_invalid"),
+                (SequenceTransport((200, b'{"data": {}}'), (401, body(m=CHEAP))), "refresh_failed"),
+                (Transport(b"{}"), "refresh_failed"),
+                (Transport(body(m=CHEAP), status=500), "refresh_failed"),
+                (Transport(body()), "refresh_failed")):
             answer, _ = self.refresh(transport=transport, hours=1)
-            self.assertEqual(answer["error"]["code"], "refresh_failed")
+            self.assertEqual(answer["error"]["code"], code)
         self.assertEqual(digest(self.path), before)
         self.assertEqual(json.dumps([api.price("m", self.path, now=now), api.free(self.path, now=now)],
                                     sort_keys=True), asked)
@@ -241,8 +338,9 @@ class RefreshTests(RefreshCase):
         with mock.patch.object(storage, "open_database", side_effect=keeping):
             self.refresh(body(m=PAID))
             self.refresh(b"{}", hours=1)
-            self.refresh(transport=Transport(error=RuntimeError("secret detail")), hours=2)
-        self.assertEqual(len(opened), 3)
+            self.refresh(transport=Transport(b"{}", status=401), hours=2)
+            self.refresh(transport=Transport(error=RuntimeError("secret detail")), hours=3)
+        self.assertEqual(len(opened), 4)
         for connection in opened:
             with self.assertRaises(sqlite3.ProgrammingError):
                 connection.execute("SELECT 1")
@@ -277,17 +375,23 @@ class RefreshTests(RefreshCase):
 
         class Recording:
             def __init__(self):
+                self.urls = []
                 made.append(self)
 
             def get(self, url, **named):
-                raise TransportError("network_error")
+                self.urls.append(url)
+                return HttpResponse(200, body(m=PAID), (("Content-Type", "application/json"),))
 
         self.assertIs(refreshing.HttpsTransport, HttpsTransport)
         before = datetime.now(timezone.utc)
         with mock.patch.object(refreshing, "HttpsTransport", Recording):
             answer = api.refresh(self.path)
         after = datetime.now(timezone.utc)
-        self.assertEqual((len(made), answer["error"]["code"]), (1, "refresh_failed"))
+        self.assertEqual((len(made), answer["ok"]), (1, True))
+        self.assertEqual(made[0].urls, [
+            "https://openrouter.ai/api/v1/key",
+            "https://openrouter.ai/api/v1/models?output_modalities=all",
+        ])
         self.assertTrue(before <= datetime.fromisoformat(answer["generated_at"].replace("Z", "+00:00")) <= after)
 
     def test_a_refresh_owns_its_one_write(self):
@@ -315,11 +419,12 @@ class BoundaryTests(unittest.TestCase):
 
     def test_the_module_imports_what_it_needs_and_nothing_else(self):
         self.assertEqual(self.imports(refreshing), {
-            "__future__:annotations", "os", "sqlite3", "collections.abc:Callable", "datetime:datetime",
+            "__future__:annotations", "json", "os", "sqlite3", "collections.abc:Callable", "datetime:datetime",
             "datetime:timezone", "pathlib:Path", "model_price_watcher:storage",
             "model_price_watcher.acquisition:AcquisitionError", "model_price_watcher.acquisition:ScanResult",
             "model_price_watcher.acquisition:scan_openrouter",
-            "model_price_watcher.transport:HttpsTransport", "model_price_watcher.transport:HttpTransport"})
+            "model_price_watcher.transport:HttpResponse", "model_price_watcher.transport:HttpsTransport",
+            "model_price_watcher.transport:HttpTransport", "model_price_watcher.transport:TransportError"})
 
     def test_refresh_is_the_only_function_of_the_interface_that_reaches_the_writer(self):
         tree = ast.parse(Path(api.__file__).read_text(encoding="utf-8"))

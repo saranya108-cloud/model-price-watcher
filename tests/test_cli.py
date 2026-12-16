@@ -309,13 +309,38 @@ class EndToEndTests(CliCase):
         with mock.patch("model_price_watcher.transport.HttpsTransport.get", get):
             status, out, err = run("refresh", "--json", "--db", str(self.path))
             plain = run("refresh", "--db", str(self.path))
-        self.assertEqual((status, err, sent), (0, "", ["Bearer sk-or-test-0123456789"] * 2))
+        self.assertEqual((status, err, sent), (0, "", ["Bearer sk-or-test-0123456789"] * 4))
         (entry,) = json.loads(out)["data"]["providers"]
-        self.assertEqual((entry["result"], entry["snapshot_id"], entry["observation_count"], entry["key_sent"]),
-                         ("ok", 1, 1, True))
+        self.assertEqual((entry["result"], entry["snapshot_id"], entry["observation_count"],
+                          entry["key_sent"], entry["key_verified"]),
+                         ("ok", 1, 1, True, True))
+        self.assertIn("key_verified: yes", plain[1])
         self.assertIn("key_sent: yes", plain[1])
         self.assertNotIn("sk-or-test", out + plain[1])
         self.assertEqual(json.loads(run("price", "m", "--json", "--db", str(self.path))[1])["data"]["kind"], "match")
+
+    def test_refresh_with_rejected_key_exits_1_with_credential_invalid_and_never_shows_it(self):
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-test-0123456789"
+        urls = []
+
+        def get(self, url, **named):
+            urls.append(url)
+            from model_price_watcher.transport import HttpResponse
+            return HttpResponse(401, b'{"error": {"message": "Invalid credentials"}}',
+                                (("Content-Type", "application/json"),))
+
+        with mock.patch("model_price_watcher.transport.HttpsTransport.get", get):
+            status, out, err = run("refresh", "--json", "--db", str(self.path))
+            plain = run("refresh", "--db", str(self.path))
+        self.assertEqual((status, err, urls), (1, "", ["https://openrouter.ai/api/v1/key"] * 2))
+        answer = json.loads(out)
+        self.assertEqual((answer["ok"], answer["error"]["code"], answer["error"]["retryable"]),
+                         (False, "credential_invalid", False))
+        self.assertEqual((plain[0], plain[2]), (1, ""))
+        self.assertIn("code: credential_invalid", plain[1])
+        self.assertNotIn("sk-or-test", out + plain[1])
+        self.assertEqual(json.loads(run("price", "m", "--json", "--db", str(self.path))[1])["error"]["code"],
+                         "no_data")
 
 
 class BoundaryTests(unittest.TestCase):
