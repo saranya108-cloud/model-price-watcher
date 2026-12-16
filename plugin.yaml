@@ -1,0 +1,29 @@
+name: model-price-watcher
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+license: MIT
+homepage: https://github.com/saranya108-cloud/model-price-watcher
+description: Local-first LLM inference pricing, free-route warnings, and observed price-decrease tracker powered by Model Price Watcher.
+tags:
+  - pricing
+  - openrouter
+  - local-first
+  - cost-tracking
+requires_env:
+  - name: OPENROUTER_API_KEY
+    description: "Your own OpenRouter API key for catalog refreshes. OpenRouter does not allow scraping; MPW makes one authenticated API request to /api/v1/models on refresh and never stores or displays your key."
+    url: "https://openrouter.ai/keys"
+    secret: true
+provides_tools:
+  - mpw_status
+  - mpw_price
+  - mpw_free
+  - mpw_deals
+  - mpw_refresh
+config_schema:
+  db_path:
+    type: str
+    default: ""
+    label: "Database path"
+    description: "Optional override path for the local MPW SQLite database (defaults to MPW_DB or ~/.model-price-watcher/mpw.sqlite3)."
