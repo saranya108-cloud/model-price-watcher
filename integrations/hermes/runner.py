@@ -22,7 +22,7 @@ except ImportError:
 
 KEY_VARIABLE = "OPENROUTER_API_KEY"
 OFFLINE_COMMANDS = frozenset(
-    {"price", "free", "deals", "provider", "status", "discount", "promo", "batch"}
+    {"price", "free", "deals", "watchlist", "provider", "status", "discount", "promo", "batch"}
 )
 OPENROUTER_DISCLAIMER = (
     "Disclaimer: OpenRouter does not allow web scraping. Model Price Watcher never scrapes web pages; "

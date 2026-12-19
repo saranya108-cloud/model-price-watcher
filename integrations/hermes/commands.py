@@ -14,6 +14,7 @@ from integrations.hermes.formatting import (
     format_price,
     format_providers,
     format_refresh,
+    format_watchlist,
 )
 from integrations.hermes.runner import OPENROUTER_DISCLAIMER, check_key_status, run_mpw
 
@@ -38,6 +39,12 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name="deals",
         description="List recent observed price decreases and qualifying free/savings entries.",
+        args_hint="[--watchlist]",
+    ),
+    CommandSpec(
+        name="watchlist",
+        description="Manage or check your optional provider-agnostic watchlist (up to 6 models).",
+        args_hint="[list | add <model> | remove <model> | clear | check]",
     ),
     CommandSpec(
         name="provider",
@@ -75,7 +82,8 @@ def _mpw_help() -> str:
         "Pricing & discovery slash commands:",
         "- `/price <offering_id_or_query>` — look up exact offering prices or matching IDs",
         "- `/free` — list active free offerings (with warnings) and ended free runs",
-        "- `/deals` — list recent observed price decreases and qualifying entries",
+        "- `/deals [--watchlist]` — list recent observed price decreases (optionally filtered to your watchlist)",
+        "- `/watchlist [list | add <model> | remove <model> | clear | check]` — optional provider-agnostic watchlist (max 6 models)",
         "- `/provider [provider_id]` — inspect provider coverage",
         "- `/discount`, `/promo`, `/batch` — source coverage status",
         "",
@@ -102,8 +110,37 @@ def build_command_handlers(
         return format_free(envelope)
 
     def handle_deals(raw_args: str = "", **kwargs: Any) -> str:
-        envelope = run_mpw(["deals"], db_path=db_path_getter())
+        arg = raw_args.strip().lower() if isinstance(raw_args, str) else ""
+        if arg in ("--watchlist", "watchlist"):
+            envelope = run_mpw(["deals", "--watchlist"], db_path=db_path_getter())
+        elif not arg:
+            envelope = run_mpw(["deals"], db_path=db_path_getter())
+        else:
+            return "Usage: /deals [--watchlist]"
         return format_deals(envelope)
+
+    def handle_watchlist(raw_args: str = "", **kwargs: Any) -> str:
+        text = raw_args.strip() if isinstance(raw_args, str) else ""
+        if not text:
+            envelope = run_mpw(["watchlist", "list"], db_path=db_path_getter())
+            return format_watchlist(envelope)
+        parts = text.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in ("list", "clear", "check"):
+            if rest:
+                return f"Usage: /watchlist {sub}"
+            envelope = run_mpw(["watchlist", sub], db_path=db_path_getter())
+            return format_watchlist(envelope)
+        if sub in ("add", "remove"):
+            if not rest:
+                return f"Usage: /watchlist {sub} <model>"
+            envelope = run_mpw(["watchlist", sub, rest], db_path=db_path_getter())
+            return format_watchlist(envelope)
+        return (
+            "Usage: /watchlist [list | add <model> | remove <model> | clear | check]\n"
+            "Example: /watchlist add deepseek-v4"
+        )
 
     def handle_provider(raw_args: str = "", **kwargs: Any) -> str:
         arg = raw_args.strip() if isinstance(raw_args, str) else ""
@@ -141,6 +178,7 @@ def build_command_handlers(
         "price": handle_price,
         "free": handle_free,
         "deals": handle_deals,
+        "watchlist": handle_watchlist,
         "provider": handle_provider,
         "discount": handle_discount,
         "promo": handle_promo,

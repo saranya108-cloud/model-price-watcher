@@ -17,7 +17,8 @@ import sys
 from model_price_watcher import api
 
 USAGE = ("usage: mpw [--json] [--db PATH] <command>\n"
-         "commands: refresh, price <text>, free, deals, discount, promo, batch, provider [<id>], status")
+         "commands: refresh, price <text>, free, deals [--watchlist], watchlist [list|add <model>|remove <model>|clear|check], "
+         "discount, promo, batch, provider [<id>], status")
 _WITH_DATABASE = {"refresh": "refresh", "free": "free", "deals": "deals", "status": "providers",
                   "provider": "providers"}                 # the command and the function of ``api`` it calls
 _NO_SOURCE = {"discount": "discounts", "promo": "promos", "batch": "batch"}
@@ -29,11 +30,13 @@ class _Unreadable(Exception):
 
 def _read(arguments: list[str]):
     """The options and the call of one command line, as (json, call), or ``_Unreadable``."""
-    as_json, database, words, rest = False, None, [], list(arguments)
+    as_json, watchlist_only, database, words, rest = False, False, None, [], list(arguments)
     while rest:
         word = rest.pop(0)
         if word == "--json":
             as_json = True
+        elif word == "--watchlist":
+            watchlist_only = True
         elif word == "--db" or word.startswith("--db="):
             if database is not None:
                 raise _Unreadable("--db is given more than once")
@@ -52,12 +55,41 @@ def _read(arguments: list[str]):
     if not words:
         raise _Unreadable("no command is given")
     command, given = words[0], words[1:]
+    if watchlist_only and command != "deals":
+        raise _Unreadable("--watchlist is only valid with deals")
     if command == "price":
         if len(given) != 1:
             raise _Unreadable("price needs exactly one text")
         return as_json, lambda: api.price(given[0], database)
     if command == "provider" and len(given) == 1:
         return as_json, lambda: api.provider(given[0], database)
+    if command == "deals":
+        if given:
+            raise _Unreadable("deals takes no further word")
+        if watchlist_only:
+            return as_json, lambda: api.deals(database, watchlist_only=True)
+        return as_json, lambda: api.deals(database)
+    if command == "watchlist":
+        if not given or (len(given) == 1 and given[0] == "list"):
+            return as_json, lambda: api.watchlist(database)
+        sub, args = given[0], given[1:]
+        if sub == "add":
+            if len(args) != 1:
+                raise _Unreadable("watchlist add needs exactly one model")
+            return as_json, lambda: api.watchlist_add(args[0], database)
+        if sub == "remove":
+            if len(args) != 1:
+                raise _Unreadable("watchlist remove needs exactly one model")
+            return as_json, lambda: api.watchlist_remove(args[0], database)
+        if sub == "clear":
+            if args:
+                raise _Unreadable("watchlist clear takes no further word")
+            return as_json, lambda: api.watchlist_clear(database)
+        if sub == "check":
+            if args:
+                raise _Unreadable("watchlist check takes no further word")
+            return as_json, lambda: api.watchlist_check(database)
+        raise _Unreadable(f"unknown watchlist subcommand {sub}")
     if command not in _WITH_DATABASE and command not in _NO_SOURCE:
         raise _Unreadable(f"unknown command {command}")
     if given:

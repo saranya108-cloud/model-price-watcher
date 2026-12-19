@@ -193,7 +193,7 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
         self.assertEqual(manifest["tags"], ["pricing", "openrouter", "local-first", "cost-tracking"])
         self.assertEqual(
             manifest["provides_tools"],
-            ["mpw_status", "mpw_price", "mpw_free", "mpw_deals", "mpw_refresh"],
+            ["mpw_status", "mpw_price", "mpw_free", "mpw_deals", "mpw_watchlist", "mpw_refresh"],
         )
         self.assertEqual(set(manifest["provides_tools"]), set(hermes_schemas.TOOL_SCHEMAS))
 
@@ -325,7 +325,7 @@ class ManifestAndStaticBoundaryTests(unittest.TestCase):
             re.IGNORECASE,
         )
         for path in targets:
-            if not path.is_file():
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
                 continue
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(sk_re.search(text), f"Token prefix in {path}")
@@ -349,7 +349,7 @@ class RegistrationAndConfigTests(unittest.TestCase):
 
         self.assertEqual(
             list(ctx.tools),
-            ["mpw_status", "mpw_price", "mpw_free", "mpw_deals", "mpw_refresh"],
+            ["mpw_status", "mpw_price", "mpw_free", "mpw_deals", "mpw_watchlist", "mpw_refresh"],
         )
         for tool in ctx.tools.values():
             self.assertEqual(tool["toolset"], "model_price_watcher")
@@ -357,7 +357,7 @@ class RegistrationAndConfigTests(unittest.TestCase):
 
         self.assertEqual(
             set(ctx.commands),
-            {"price", "free", "deals", "provider", "discount", "promo", "batch", "mpw"},
+            {"price", "free", "deals", "watchlist", "provider", "discount", "promo", "batch", "mpw"},
         )
         self.assertNotIn("status", ctx.commands)
         self.assertEqual(ctx.commands["price"]["args_hint"], "<offering_id_or_query>")
@@ -1155,6 +1155,56 @@ class FormattingEdgeCasesTests(unittest.TestCase):
                 "Observed price decreases are factual catalog rate drops over the last 30 days, "
                 "never called discounts or promotions.",
             )
+
+
+class WatchlistHermesPluginTests(unittest.TestCase):
+    def test_watchlist_tool_and_slash_commands_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "mpw.sqlite3"
+            now = datetime.now(timezone.utc)
+            _populate_openrouter_db(
+                db,
+                (now - timedelta(hours=4), {"deepseek/deepseek-v4-pro": PAID, "vendor/other": PAID}),
+                (now - timedelta(hours=1), {"deepseek/deepseek-v4-pro": CHEAP, "vendor/other": CHEAP}),
+            )
+            ctx = MockPluginContext(db_path=str(db))
+            register(ctx)
+
+            # Empty by default (optional)
+            empty_list = json.loads(ctx.tools["mpw_watchlist"]["handler"]({"action": "list"}))
+            self.assertTrue(empty_list["ok"])
+            self.assertFalse(empty_list["data"]["configured"])
+            self.assertEqual(empty_list["data"]["max_models"], 6)
+
+            # Add via slash command
+            add_text = ctx.commands["watchlist"]["handler"]("add deepseek-v4")
+            self.assertIn("Added to watchlist (1/6): deepseek-v4", add_text)
+
+            # Check via tool and slash command
+            check_json = json.loads(ctx.tools["mpw_watchlist"]["handler"]({"action": "check"}))
+            self.assertTrue(check_json["ok"])
+            self.assertEqual(len(check_json["data"]["deals"]), 1)
+            self.assertEqual(check_json["data"]["deals"][0]["offering_id"], "deepseek/deepseek-v4-pro")
+
+            check_text = ctx.commands["watchlist"]["handler"]("check")
+            self.assertIn("deepseek/deepseek-v4-pro", check_text)
+            self.assertIn("Observed price decrease", check_text)
+
+            # Filter deals via mpw_deals(watchlist_only=True) and /deals --watchlist
+            filtered = json.loads(ctx.tools["mpw_deals"]["handler"]({"watchlist_only": True}))
+            self.assertTrue(filtered["ok"])
+            self.assertEqual(
+                [row["offering_id"] for row in filtered["data"]["rows"]],
+                ["deepseek/deepseek-v4-pro"],
+            )
+            deals_cmd_text = ctx.commands["deals"]["handler"]("--watchlist")
+            self.assertIn("Watchlist filter (1/6): deepseek-v4", deals_cmd_text)
+            self.assertIn("deepseek/deepseek-v4-pro", deals_cmd_text)
+            self.assertNotIn("vendor/other", deals_cmd_text)
+
+            # Clear via slash command
+            clear_text = ctx.commands["watchlist"]["handler"]("clear")
+            self.assertIn("Cleared watchlist (1 model removed).", clear_text)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,44 @@ MPW_FREE_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "Optional case-sensitive substring filter on offering_id.",
             },
+            "watchlist_only": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "When true, restrict deals to offerings matching the user's optional "
+                    "provider-agnostic watchlist (case-insensitive substring match)."
+                ),
+            },
+        },
+        "additionalProperties": False,
+    },
+}
+
+MPW_WATCHLIST_SCHEMA: dict[str, Any] = {
+    "name": "mpw_watchlist",
+    "description": (
+        "Manage or check the user's optional, provider-agnostic model watchlist (up to 6 models). "
+        "Actions: 'list' (show watched models), 'add' (add a model), 'remove' (remove a model), "
+        "'clear' (clear all), or 'check' (check watched models across all supported providers for "
+        "current prices, FREE warnings, and recent observed price decreases). Runs offline."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "add", "remove", "clear", "check"],
+                "default": "list",
+                "description": "Watchlist action to perform (default: 'list').",
+            },
+            "model": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Provider-agnostic model name or substring (required for 'add' and 'remove', "
+                    "e.g. 'deepseek-v4', 'gpt-4o', or 'openai/gpt-4o')."
+                ),
+            },
         },
         "additionalProperties": False,
     },
@@ -102,6 +140,44 @@ MPW_DEALS_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "Optional case-sensitive substring filter on offering_id.",
             },
+            "watchlist_only": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "When true, restrict deals to offerings matching the user's optional "
+                    "provider-agnostic watchlist (case-insensitive substring match)."
+                ),
+            },
+        },
+        "additionalProperties": False,
+    },
+}
+
+MPW_WATCHLIST_SCHEMA: dict[str, Any] = {
+    "name": "mpw_watchlist",
+    "description": (
+        "Manage or check the user's optional, provider-agnostic model watchlist (up to 6 models). "
+        "Actions: 'list' (show watched models), 'add' (add a model), 'remove' (remove a model), "
+        "'clear' (clear all), or 'check' (check watched models across all supported providers for "
+        "current prices, FREE warnings, and recent observed price decreases). Runs offline."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "add", "remove", "clear", "check"],
+                "default": "list",
+                "description": "Watchlist action to perform (default: 'list').",
+            },
+            "model": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Provider-agnostic model name or substring (required for 'add' and 'remove', "
+                    "e.g. 'deepseek-v4', 'gpt-4o', or 'openai/gpt-4o')."
+                ),
+            },
         },
         "additionalProperties": False,
     },
@@ -127,5 +203,6 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "mpw_price": MPW_PRICE_SCHEMA,
     "mpw_free": MPW_FREE_SCHEMA,
     "mpw_deals": MPW_DEALS_SCHEMA,
+    "mpw_watchlist": MPW_WATCHLIST_SCHEMA,
     "mpw_refresh": MPW_REFRESH_SCHEMA,
 }

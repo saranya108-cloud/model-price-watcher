@@ -20,6 +20,7 @@ provides_tools:
   - mpw_price
   - mpw_free
   - mpw_deals
+  - mpw_watchlist
   - mpw_refresh
 config_schema:
   db_path:

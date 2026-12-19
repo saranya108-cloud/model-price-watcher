@@ -211,6 +211,19 @@ def format_free(envelope: dict[str, Any]) -> str:
     last_refresh = or_cov.get("last_successful_refresh") or "none"
 
     lines = [f"OpenRouter coverage: {cov_state} (last refresh: {last_refresh})"]
+    watchlist_meta = data.get("watchlist")
+    if isinstance(watchlist_meta, dict):
+        watched = watchlist_meta.get("models") or []
+        max_models = watchlist_meta.get("max_models", 6)
+        if watchlist_meta.get("configured"):
+            lines.append(
+                f"Watchlist filter ({len(watched)}/{max_models}): {', '.join(watched)}"
+            )
+        else:
+            lines.append(
+                f"Watchlist filter active, but no models are configured (optional, up to {max_models}). "
+                "Add models with /watchlist add <model>."
+            )
     if cov_state == "stale":
         lines.append(
             "Stored data is stale (older than 24 hours); no current free offers are listed. "
@@ -275,6 +288,19 @@ def format_deals(envelope: dict[str, Any]) -> str:
     last_refresh = or_cov.get("last_successful_refresh") or "none"
 
     lines = [f"OpenRouter coverage: {cov_state} (last refresh: {last_refresh})"]
+    watchlist_meta = data.get("watchlist")
+    if isinstance(watchlist_meta, dict):
+        watched = watchlist_meta.get("models") or []
+        max_models = watchlist_meta.get("max_models", 6)
+        if watchlist_meta.get("configured"):
+            lines.append(
+                f"Watchlist filter ({len(watched)}/{max_models}): {', '.join(watched)}"
+            )
+        else:
+            lines.append(
+                f"Watchlist filter active, but no models are configured (optional, up to {max_models}). "
+                "Add models with /watchlist add <model>."
+            )
     if cov_state == "stale":
         lines.append(
             "Stored data is stale (older than 24 hours); no current deals are listed. "
@@ -322,11 +348,19 @@ def format_deals(envelope: dict[str, Any]) -> str:
                     lines.extend(_format_free_lines(free_block, indent="  "))
             lines.extend(_format_unresolved_programs(row.get("unresolved_programs"), indent="  "))
     elif cov_state != "stale":
-        lines.append(
-            "No qualifying entries or recent observed price decreases "
-            "(detecting a price decrease requires at least 2 snapshots taken at different times "
-            "with a rate drop between them)."
-        )
+        if isinstance(watchlist_meta, dict) and watchlist_meta.get("configured"):
+            lines.append(
+                "No qualifying entries or recent observed price decreases matching your watchlist "
+                f"(total unfiltered deals: {watchlist_meta.get('total_unfiltered_rows', 0)})."
+            )
+        elif isinstance(watchlist_meta, dict) and not watchlist_meta.get("configured"):
+            lines.append("No watchlist models configured yet.")
+        else:
+            lines.append(
+                "No qualifying entries or recent observed price decreases "
+                "(detecting a price decrease requires at least 2 snapshots taken at different times "
+                "with a rate drop between them)."
+            )
 
     not_listed = data.get("not_listed") or {}
     nonzero = [
@@ -419,6 +453,155 @@ def format_no_source(envelope: dict[str, Any]) -> str:
         state = info.get("state", "no_source")
         last_refresh = info.get("last_successful_refresh") or "none"
         lines.append(f"- {provider_id}: state={state}, last_successful_refresh={last_refresh}")
+    return "\n".join(lines)
+
+
+def _format_deal_reasons(reasons: list[dict[str, Any]], *, indent: str = "  ") -> list[str]:
+    lines: list[str] = []
+    for reason in reasons:
+        kind = reason.get("kind")
+        if kind == "observed_price_decrease":
+            lines.append(
+                f"{indent}Observed price decrease (observed_at: {reason.get('observed_at', 'unknown')}):"
+            )
+            for change in reason.get("changes") or []:
+                dim = change.get("dimension", "unknown")
+                other = change.get("dimension_other")
+                if other:
+                    dim = f"{dim} ({other})"
+                prev = change.get("previous")
+                curr = change.get("current")
+                prev_text = prev if prev is not None else "unknown"
+                curr_text = curr if curr is not None else "unknown"
+                direction = change.get("direction", "unknown")
+                lines.append(f"{indent}  {dim}: {prev_text} -> {curr_text} ({direction})")
+        elif kind == "free":
+            lines.append(
+                f"{indent}Free qualifier (group {reason.get('group_index', 0)}): "
+                f"{reason.get('reason', 'unknown')}"
+            )
+        elif kind == "saving":
+            lines.append(
+                f"{indent}Qualified saving (group {reason.get('group_index', 0)} "
+                f"vs ref {reason.get('reference_group_index', 0)}): "
+                f"{reason.get('qualifier', 'unknown')} ({reason.get('outcome', 'unknown')})"
+            )
+    return lines
+
+
+def format_watchlist(envelope: dict[str, Any]) -> str:
+    """Format an MPW `watchlist` envelope (`list`, `add`, `remove`, `clear`, or `check`)."""
+    if not envelope.get("ok"):
+        return _format_error(envelope)
+    data = envelope.get("data") or {}
+    action = data.get("action", "list")
+    models = data.get("models") or []
+    max_models = data.get("max_models", 6)
+
+    if action == "add":
+        model = data.get("model", "")
+        if data.get("already_present"):
+            header = f"Already on watchlist ({len(models)}/{max_models}): {model}"
+        else:
+            header = f"Added to watchlist ({len(models)}/{max_models}): {model}"
+        lines = [header]
+        if models:
+            lines.append("Watched models: " + ", ".join(models))
+        return "\n".join(lines)
+
+    if action == "remove":
+        model = data.get("model", "")
+        lines = [f"Removed from watchlist ({len(models)}/{max_models}): {model}"]
+        if models:
+            lines.append("Watched models: " + ", ".join(models))
+        else:
+            lines.append("Watchlist is now empty.")
+        return "\n".join(lines)
+
+    if action == "clear":
+        cleared = data.get("cleared_count", 0)
+        return f"Cleared watchlist ({cleared} model{'s' if cleared != 1 else ''} removed)."
+
+    if action == "list":
+        if not models:
+            return (
+                f"Watchlist is not configured (0/{max_models} models; optional).\n"
+                "Add up to 6 provider-agnostic models to watch for deals with: /watchlist add <model>"
+            )
+        lines = [f"Watchlist ({len(models)}/{max_models} models, provider-agnostic):"]
+        for item in models:
+            lines.append(f"- {item}")
+        lines.append("Run /watchlist check to inspect current prices and deals, or /deals --watchlist.")
+        return "\n".join(lines)
+
+    # action == "check"
+    if not models:
+        return (
+            f"Watchlist is not configured (0/{max_models} models; optional).\n"
+            "Add up to 6 provider-agnostic models to watch for deals with: /watchlist add <model>"
+        )
+
+    coverage = data.get("coverage") or {}
+    lines = [f"Watchlist check ({len(models)}/{max_models} models):"]
+    for provider_id, info in coverage.items():
+        state = info.get("state", "unknown")
+        if state == "no_source":
+            continue
+        last_refresh = info.get("last_successful_refresh") or "none"
+        lines.append(f"Coverage [{provider_id}]: {state} (last refresh: {last_refresh})")
+        if state == "stale":
+            lines.append(
+                "Stored data is stale (older than 24 hours); no current prices are shown. "
+                "Run /mpw refresh to update."
+            )
+
+    has_free = False
+    watched_deals = data.get("deals") or []
+    if watched_deals:
+        lines.append(f"Matching deals ({len(watched_deals)}):")
+        for row in watched_deals:
+            matched = ", ".join(row.get("matched_watchlist") or [])
+            lines.append(
+                f"- {row.get('offering_id', '')} [{row.get('provider', 'unknown')}] "
+                f"(matched: {matched}; observed_at: {row.get('observed_at', 'unknown')})"
+            )
+            lines.extend(_format_deal_reasons(row.get("reasons") or [], indent="  "))
+            for group in row.get("groups") or []:
+                free_block = group.get("free")
+                if free_block is not None:
+                    has_free = True
+                    lines.extend(_format_free_lines(free_block, indent="  "))
+            lines.extend(_format_unresolved_programs(row.get("unresolved_programs"), indent="  "))
+    else:
+        lines.append("Matching deals: none.")
+
+    lines.append("Watched models:")
+    for entry in data.get("entries") or []:
+        query = entry.get("query", "")
+        offers = entry.get("offers") or []
+        if not offers:
+            lines.append(f"- {query}: 0 matching offerings")
+            continue
+        lines.append(f"- {query}: {len(offers)} matching offering{'s' if len(offers) != 1 else ''}")
+        for offer in offers:
+            status = offer.get("status") or {}
+            provider_id = offer.get("provider", "unknown")
+            offering_id = offer.get("offering_id", "")
+            if not status.get("current"):
+                reasons = ", ".join(status.get("reasons") or ["not_current"])
+                lines.append(f"  - {offering_id} [{provider_id}]: not current ({reasons})")
+                continue
+            lines.append(f"  - {offering_id} [{provider_id}] (observed_at: {offer.get('observed_at', 'unknown')}):")
+            for group in offer.get("groups") or []:
+                for component in group.get("prices") or []:
+                    lines.append(f"    {_format_component(component)}")
+                free_block = group.get("free")
+                if free_block is not None:
+                    has_free = True
+                    lines.extend(_format_free_lines(free_block, indent="    "))
+            lines.extend(_format_unresolved_programs(offer.get("unresolved_programs"), indent="    "))
+
+    lines.append(FREE_NOTE if has_free else PRICE_NOTE)
     return "\n".join(lines)
 
 

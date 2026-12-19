@@ -149,8 +149,14 @@ def build_tool_handlers(
             filter_text = _parse_filter(payload_args)
             if isinstance(filter_text, dict):
                 return _dumps(filter_text)
+            watchlist_only = payload_args.get("watchlist_only", False)
+            if watchlist_only is None:
+                watchlist_only = False
+            if type(watchlist_only) is not bool:
+                return _dumps(_invalid_argument("deals", "watchlist_only must be a boolean"))
 
-            envelope = run_mpw(["deals"], db_path=db_path_getter())
+            cli_args = ["deals", "--watchlist"] if watchlist_only else ["deals"]
+            envelope = run_mpw(cli_args, db_path=db_path_getter())
             if envelope.get("ok"):
                 data = envelope["data"]
                 all_rows = data.get("rows", [])
@@ -167,10 +173,16 @@ def build_tool_handlers(
                     data["filter"] = filter_text
                     data["matched_rows"] = len(matched_rows)
                 if not data["rows"]:
-                    data["note"] = (
-                        "No qualifying entries or recent observed price decreases yet; "
-                        "detecting a price decrease requires at least 2 snapshots with a rate drop between them."
-                    )
+                    if watchlist_only and not (data.get("watchlist") or {}).get("configured"):
+                        data["note"] = (
+                            "No watchlist is configured yet (optional, up to 6 models). "
+                            "Use mpw_watchlist(action='add', model='<model>') to add models."
+                        )
+                    else:
+                        data["note"] = (
+                            "No qualifying entries or recent observed price decreases yet; "
+                            "detecting a price decrease requires at least 2 snapshots with a rate drop between them."
+                        )
                 else:
                     data["note"] = (
                         "Observed price decreases are factual catalog rate drops over the last 30 days, "
@@ -179,6 +191,44 @@ def build_tool_handlers(
             return _dumps(envelope)
         except Exception as exc:
             return _dumps(_invalid_argument("deals", f"unexpected error: {type(exc).__name__}"))
+
+    def handle_watchlist(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        try:
+            payload_args = args if isinstance(args, dict) else {}
+            action = payload_args.get("action", "list")
+            if action is None:
+                action = "list"
+            if not isinstance(action, str) or action not in ("list", "add", "remove", "clear", "check"):
+                return _dumps(
+                    _invalid_argument(
+                        "watchlist",
+                        "action must be one of: list, add, remove, clear, check",
+                    )
+                )
+            model = payload_args.get("model")
+            if action in ("add", "remove"):
+                if not isinstance(model, str) or not model.strip():
+                    return _dumps(
+                        _invalid_argument("watchlist", f"watchlist {action} requires a non-empty model")
+                    )
+                cli_args = ["watchlist", action, model.strip()]
+            else:
+                if model is not None:
+                    return _dumps(
+                        _invalid_argument("watchlist", f"model is only valid for add or remove, not {action}")
+                    )
+                cli_args = ["watchlist", action]
+            envelope = run_mpw(cli_args, db_path=db_path_getter())
+            if envelope.get("ok") and action == "check":
+                data = envelope.get("data")
+                if isinstance(data, dict):
+                    data["note"] = (
+                        "Published catalog prices as observed; a free assessment is not a "
+                        "guarantee of free execution or final charges."
+                    )
+            return _dumps(envelope)
+        except Exception as exc:
+            return _dumps(_invalid_argument("watchlist", f"unexpected error: {type(exc).__name__}"))
 
     def handle_refresh(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
         try:
@@ -199,6 +249,7 @@ def build_tool_handlers(
         "mpw_price": handle_price,
         "mpw_free": handle_free,
         "mpw_deals": handle_deals,
+        "mpw_watchlist": handle_watchlist,
         "mpw_refresh": handle_refresh,
     }
 

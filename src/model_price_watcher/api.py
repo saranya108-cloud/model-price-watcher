@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from model_price_watcher import refreshing, storage
+from model_price_watcher import refreshing, storage, watchlist as watchlist_store
 from model_price_watcher.offers.interpret import read_offers
 from model_price_watcher.offers.model import (
     CloseReason, FreeWarningCode, FreshnessState, Presence, TimeRestrictionKind,
@@ -458,26 +458,244 @@ def _reasons(view: _View, changes: dict, candidate, moment: datetime) -> tuple[l
     return reasons, old, unknown
 
 
-def deals(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+def _deal_rows(view: _View, moment: datetime) -> tuple[list[dict], dict[str, int]]:
+    """Build all listable deal rows and not_listed counts from a ``_View``."""
+    offers = {offer.offer_id: offer for offer in view.report.offers}
+    changes = {(item.offer_id, item.to_occurrence, item.to_group): item for item in view.report.changes}
+    rows, counts = [], {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0}
+    for candidate in view.report.deal_candidates:
+        reasons, old, unknown = _reasons(view, changes, candidate, moment)
+        if reasons:
+            rows.append(dict(_offer_row(view, offers[candidate.offer_id]), reasons=reasons))
+        else:
+            counts["candidates"] += 1
+            counts["decrease_not_recent"] += int(old)
+            counts["free_usage_limit_unknown"] += int(unknown)
+    rows.sort(key=lambda row: (row["offering_id"], row["offer_id"]))
+    return rows, counts
+
+
+def _load_watchlist_models(database) -> tuple[Path, list[str]]:
+    path = watchlist_store.watchlist_path(database_path(database))
+    try:
+        models = watchlist_store.load_watchlist(path)
+    except watchlist_store.WatchlistError as failure:
+        raise _Refusal("watchlist_invalid", str(failure)) from None
+    return path, models
+
+
+def deals(database: str | os.PathLike | None = None, now: datetime | None = None, *,
+          watchlist_only: bool = False) -> dict:
     """The deal candidates of the report that have a reason to be listed, each as its offer row with the
-    reasons. A decrease is an observed price decrease: it is never called a discount or a promotion."""
+    reasons. A decrease is an observed price decrease: it is never called a discount or a promotion.
+    When ``watchlist_only`` is true, filters rows to offerings matching the user's optional watchlist."""
     def body(moment: datetime) -> dict:
+        if type(watchlist_only) is not bool:
+            raise _Refusal("invalid_argument", "watchlist_only must be a boolean")
+        watched_models: list[str] | None = None
+        if watchlist_only:
+            _, watched_models = _load_watchlist_models(database)
         with _reading(database) as connection:
             view = _View(connection, moment)
-            offers = {offer.offer_id: offer for offer in view.report.offers}
-            changes = {(item.offer_id, item.to_occurrence, item.to_group): item for item in view.report.changes}
-            rows, counts = [], {"candidates": 0, "decrease_not_recent": 0, "free_usage_limit_unknown": 0}
-            for candidate in view.report.deal_candidates:
-                reasons, old, unknown = _reasons(view, changes, candidate, moment)
-                if reasons:
-                    rows.append(dict(_offer_row(view, offers[candidate.offer_id]), reasons=reasons))
-                else:
-                    counts["candidates"] += 1
-                    counts["decrease_not_recent"] += int(old)
-                    counts["free_usage_limit_unknown"] += int(unknown)
-            rows.sort(key=lambda row: (row["offering_id"], row["offer_id"]))
+            rows, counts = _deal_rows(view, moment)
+            if watchlist_only:
+                assert watched_models is not None
+                total_unfiltered = len(rows)
+                filtered_rows = []
+                for row in rows:
+                    matched = watchlist_store.matching_models(row["offering_id"], watched_models)
+                    if matched:
+                        filtered_rows.append(dict(row, matched_watchlist=matched))
+                return {
+                    "rows": filtered_rows,
+                    "not_listed": counts,
+                    "coverage": view.coverage,
+                    "watchlist": {
+                        "configured": bool(watched_models),
+                        "models": watched_models,
+                        "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+                        "total_unfiltered_rows": total_unfiltered,
+                    },
+                }
             return {"rows": rows, "not_listed": counts, "coverage": view.coverage}
     return _answer("deals", now, body)
+
+
+# ---------------------------------------------------------------------------
+# Optional provider-agnostic watchlist (max 6 models).
+
+def watchlist(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """List the user's optional provider-agnostic watchlist (read-only, never creates files)."""
+    def body(moment: datetime) -> dict:
+        path, models = _load_watchlist_models(database)
+        return {
+            "action": "list",
+            "configured": bool(models),
+            "models": models,
+            "count": len(models),
+            "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+            "path": str(path),
+        }
+    return _answer("watchlist", now, body)
+
+
+def watchlist_add(model: str, database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """Add a provider-agnostic model query to the optional watchlist (max 6 models)."""
+    def body(moment: datetime) -> dict:
+        path = watchlist_store.watchlist_path(database_path(database))
+        try:
+            models, stored, added = watchlist_store.add_model(path, model)
+        except ValueError as failure:
+            raise _Refusal("invalid_argument", str(failure)) from None
+        except watchlist_store.WatchlistFullError as failure:
+            raise _Refusal(
+                "watchlist_full",
+                str(failure),
+                remedy="remove a model with 'mpw watchlist remove <model>' before adding another",
+            ) from None
+        except watchlist_store.WatchlistError as failure:
+            raise _Refusal("watchlist_invalid", str(failure)) from None
+        return {
+            "action": "add",
+            "configured": bool(models),
+            "model": stored,
+            "added": added,
+            "already_present": not added,
+            "models": models,
+            "count": len(models),
+            "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+            "path": str(path),
+        }
+    return _answer("watchlist", now, body)
+
+
+def watchlist_remove(model: str, database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """Remove a model query from the optional watchlist (case-insensitive)."""
+    def body(moment: datetime) -> dict:
+        path = watchlist_store.watchlist_path(database_path(database))
+        try:
+            models, removed = watchlist_store.remove_model(path, model)
+        except ValueError as failure:
+            raise _Refusal("invalid_argument", str(failure)) from None
+        except watchlist_store.WatchlistNotFoundError as failure:
+            raise _Refusal("not_found", str(failure)) from None
+        except watchlist_store.WatchlistError as failure:
+            raise _Refusal("watchlist_invalid", str(failure)) from None
+        return {
+            "action": "remove",
+            "configured": bool(models),
+            "model": removed,
+            "removed": True,
+            "models": models,
+            "count": len(models),
+            "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+            "path": str(path),
+        }
+    return _answer("watchlist", now, body)
+
+
+def watchlist_clear(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """Clear all entries from the optional watchlist."""
+    def body(moment: datetime) -> dict:
+        path = watchlist_store.watchlist_path(database_path(database))
+        try:
+            cleared = watchlist_store.clear_watchlist(path)
+        except watchlist_store.WatchlistError as failure:
+            raise _Refusal("watchlist_invalid", str(failure)) from None
+        return {
+            "action": "clear",
+            "configured": False,
+            "cleared_count": cleared,
+            "models": [],
+            "count": 0,
+            "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+            "path": str(path),
+        }
+    return _answer("watchlist", now, body)
+
+
+def watchlist_check(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
+    """Check all watched models against all supported providers in the local catalog (read-only)."""
+    def body(moment: datetime) -> dict:
+        path, models = _load_watchlist_models(database)
+        if not models:
+            with _reading(database) as connection:
+                entries = [_entry(connection, provider_name, moment) for provider_name in KNOWN_PROVIDERS]
+            coverage = {
+                item["provider"]: {
+                    "state": item["state"],
+                    "last_successful_refresh": item["last_successful_refresh"],
+                }
+                for item in entries
+            }
+            return {
+                "action": "check",
+                "configured": False,
+                "models": [],
+                "count": 0,
+                "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+                "path": str(path),
+                "entries": [],
+                "deals": [],
+                "coverage": coverage,
+            }
+
+        with _reading(database) as connection:
+            view = _View(connection, moment)
+            present_offers = sorted(
+                (offer for offer in view.report.offers if offer.presence is Presence.PRESENT),
+                key=lambda offer: (offer.offer_key.exact_provider_catalog_id, offer.offer_id),
+            )
+            all_deals, _ = _deal_rows(view, moment)
+            all_ended: list[dict] = []
+            if view.coverage[OPENROUTER]["state"] != STALE:
+                for offer in sorted(
+                    view.report.offers,
+                    key=lambda item: (item.offer_key.exact_provider_catalog_id, item.offer_id),
+                ):
+                    all_ended.extend(sorted(_ended(view, offer, moment), key=lambda row: row["ended_snapshot_id"]))
+
+            entries_out = []
+            for query in models:
+                matched_offers = [
+                    _offer_row(view, offer)
+                    for offer in present_offers
+                    if watchlist_store.matching_models(offer.offer_key.exact_provider_catalog_id, (query,))
+                ]
+                matched_deals = [
+                    row for row in all_deals
+                    if watchlist_store.matching_models(row["offering_id"], (query,))
+                ]
+                matched_ended = [
+                    row for row in all_ended
+                    if watchlist_store.matching_models(row["offering_id"], (query,))
+                ]
+                entries_out.append({
+                    "query": query,
+                    "matched_count": len(matched_offers),
+                    "offers": matched_offers,
+                    "deals": matched_deals,
+                    "ended_free": matched_ended,
+                })
+
+            watched_deals = []
+            for row in all_deals:
+                matched = watchlist_store.matching_models(row["offering_id"], models)
+                if matched:
+                    watched_deals.append(dict(row, matched_watchlist=matched))
+
+            return {
+                "action": "check",
+                "configured": True,
+                "models": models,
+                "count": len(models),
+                "max_models": watchlist_store.MAX_WATCHLIST_MODELS,
+                "path": str(path),
+                "entries": entries_out,
+                "deals": watched_deals,
+                "coverage": view.coverage,
+            }
+    return _answer("watchlist", now, body)
 
 
 # ---------------------------------------------------------------------------

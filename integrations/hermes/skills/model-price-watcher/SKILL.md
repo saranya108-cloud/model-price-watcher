@@ -36,5 +36,10 @@ Use the `mpw_*` tools for **factual catalog pricing lookup only**.
    - Because OpenRouter applies per-account catalog filtering (such as account privacy/provider settings), switching keys or accounts changes how many models `/api/v1/models` returns and the observed catalog universe.
    - **NEVER ask the user to paste their API key into chat.** If `OPENROUTER_API_KEY` is missing or unscoped, instruct the user to configure `OPENROUTER_API_KEY` in `~/.hermes/.env` (ensuring `OPENROUTER_API_KEY=<your-openrouter-key>` is **uncommented**, with no leading `#`) or in their active Hermes profile environment.
 
-5. **Memory hygiene:**
+5. **Optional provider-agnostic watchlist (up to 6 models):**
+   - Users may optionally configure up to 6 provider-agnostic model names/substrings using `mpw_watchlist` (`list`, `add`, `remove`, `clear`, `check`) or `/watchlist`, and filter deals via `mpw_deals(watchlist_only=True)` or `/deals --watchlist`.
+   - Watchlist entries are never required, are stored locally in `watchlist.json` (not in SQLite or `MEMORY.md`), and match offerings across all supported providers by case-insensitive substring.
+   - Always preserve all FREE assessment warnings, `unresolved_programs`, and strict `observed_price_decrease` terminology when reporting watchlist results.
+
+6. **Memory hygiene:**
    - **NEVER** copy raw pricing catalogs, model lists, or snapshot price tables into `MEMORY.md` or persistent memory.

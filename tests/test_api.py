@@ -1802,6 +1802,7 @@ class BoundaryTests(unittest.TestCase):
             "__future__:annotations", "os", "sqlite3", "contextlib:contextmanager", "datetime:datetime",
             "datetime:timedelta", "datetime:timezone", "decimal:Decimal", "pathlib:Path",
             "model_price_watcher:refreshing", "model_price_watcher:storage",
+            "model_price_watcher:watchlist",
             "model_price_watcher.offers.interpret:read_offers",
             "model_price_watcher.offers.model:CloseReason",
             "model_price_watcher.offers.model:FreeWarningCode",

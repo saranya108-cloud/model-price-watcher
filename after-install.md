@@ -32,7 +32,8 @@ Local-first LLM inference pricing, free-route warnings, and observed price-decre
 - `/mpw help` — show MPW plugin usage and command summary
 - `/price <model>` — show current list rates and free warnings for an exact OpenRouter offering ID, or matching suggestions
 - `/free` — list currently discoverable free offerings (with assurance level and warnings) and recently ended free runs
-- `/deals` — list recent observed price decreases (never called discounts or promotions) and qualifying free/savings rows. Note: `deals` requires at least 2 snapshots with an observed price drop between them, so a newly initialized 1-snapshot database returns 0 rows by design.
+- `/deals` — list recent observed price decreases (never called discounts or promotions) and qualifying free/savings rows (add `--watchlist` to filter to your optional watchlist). Note: `deals` requires at least 2 snapshots with an observed price drop between them, so a newly initialized 1-snapshot database returns 0 rows by design.
+- `/watchlist [list | add <model> | remove <model> | clear | check]` — optionally track up to 6 provider-agnostic models to watch for deals and current pricing (stored locally in `~/.model-price-watcher/watchlist.json`)
 - `/provider [id]` — inspect supported provider states (`openrouter`, `cheaper_inference.public.standard`)
 - `/discount`, `/promo`, `/batch` — check coverage status (currently reports no supported source yet)
 
