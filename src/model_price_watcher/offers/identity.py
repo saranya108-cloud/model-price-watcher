@@ -57,24 +57,27 @@ def _component_key(component: PriceComponent) -> tuple:
             component.commercial_role.name)
 
 
-def _sorted_components(components: tuple) -> tuple:
-    pairs = [(c, _component_tree(c)) for c in components]
-    return tuple(c for c, _ in _ordered(pairs, _component_key))
-
-
 def _require_unique(name: str, keys: list) -> None:
     if len(set(keys)) != len(keys):
         raise ValueError(f"duplicate {name} in offer state")
 
 
-def _group_tree(group: PriceGroup) -> Tagged:
-    components = _sorted_components(group.components)
-    return ("a", (tag(group.applicability), ("a", tuple(_component_tree(c) for c in components))))
+def _group_pairs(price_groups: tuple, *, canonicalize: bool) -> list:
+    """Keep the D10 component order and its tagged trees together for both projections."""
+    groups = []
+    for group in _tuple_of("price_groups", price_groups, PriceGroup):
+        pairs = [(c, _component_tree(c)) for c in group.components]
+        ordered = _ordered(pairs, _component_key)
+        if canonicalize:
+            group = PriceGroup(group.applicability, tuple(c for c, _ in ordered))
+        components = ("a", tuple(tree for _, tree in ordered))
+        tree = ("a", (tag(group.applicability), components))
+        groups.append((group, tree))
+    return groups
 
 
-def _parts(price_groups, conditions, eligibility, usage_limits, program_references, uninterpreted):
+def _parts(groups, conditions, eligibility, usage_limits, program_references, uninterpreted):
     """Each collection as (item, tree) pairs in canonical order (D10)."""
-    groups = [(g, _group_tree(g)) for g in _tuple_of("price_groups", price_groups, PriceGroup)]
     conds = [(c, ("a", (("s", c.name), tag(c.value))))
              for c in _tuple_of("conditions", conditions, Condition)]
     elig = [(e, ("a", (tag(e.audience), ("a", tuple(("s", r) for r in sorted(e.requirements))))))
@@ -109,11 +112,10 @@ def canonical_collections(price_groups, conditions, eligibility, usage_limits,
                     [c.name for c in _tuple_of("conditions", conditions, Condition)])
     _require_unique("uninterpreted field_path",
                     [f.field_path for f in _tuple_of("uninterpreted", uninterpreted, UninterpretedField)])
-    price_groups = tuple(PriceGroup(g.applicability, _sorted_components(g.components))
-                         for g in price_groups)
+    groups = _group_pairs(price_groups, canonicalize=True)
     eligibility = tuple(Eligibility(e.audience, tuple(sorted(e.requirements)))
                         for e in _tuple_of("eligibility", eligibility, Eligibility))
-    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
+    parts = _parts(groups, conditions, eligibility, usage_limits, program_references,
                    uninterpreted)
     return tuple(tuple(item for item, _ in part) for part in parts)
 
@@ -122,7 +124,8 @@ def content_tree(*, price_groups, conditions, eligibility, usage_limits, program
                  uninterpreted) -> Tagged:
     """The AM-8 §3 commercial-content projection in the D10 layout. Provenance,
     offer_id, evidence refs, policy identifiers and rule_id never enter it."""
-    parts = _parts(price_groups, conditions, eligibility, usage_limits, program_references,
+    groups = _group_pairs(price_groups, canonicalize=False)
+    parts = _parts(groups, conditions, eligibility, usage_limits, program_references,
                    uninterpreted)
     return ("a", tuple(("a", tuple(tree for _, tree in part)) for part in parts))
 

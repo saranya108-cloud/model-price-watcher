@@ -4,7 +4,9 @@ import dataclasses
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 
+from model_price_watcher.offers import identity
 from model_price_watcher.offers.canonical import encode_tagged
 from model_price_watcher.offers.identity import (
     build_offer_state, content_digest, content_tree, identity_tree, offer_id, uninterpreted_field,
@@ -180,6 +182,61 @@ class ContentDigestTests(unittest.TestCase):
 
 
 class ContentStructureTests(unittest.TestCase):
+    @staticmethod
+    def _projected_components(tree):
+        """Unpack the D10 component array for a single price group."""
+        groups, *_ = tree[1]
+        (group,) = groups[1]
+        _, components = group[1]
+        return components[1]
+
+    def test_each_projection_builds_each_component_tree_once(self):
+        prov = provenance()
+        first = component(DimensionKind.INPUT_TOKENS, "1", prov)
+        second = component(DimensionKind.OUTPUT_TOKENS, "2", prov)
+        group = PriceGroup(Applicability.unrepresented(), (second, first))
+        args = dict(price_groups=(group,), conditions=(), eligibility=(), usage_limits=(),
+                    program_references=(), uninterpreted=())
+        for project in (content_tree, identity.canonical_collections):
+            with self.subTest(project=project.__name__):
+                with patch.object(identity, "_component_tree", wraps=identity._component_tree) as build:
+                    project(**args)
+                self.assertCountEqual([call.args[0] for call in build.call_args_list], [first, second])
+
+    def test_content_tree_breaks_component_key_ties_but_state_rejects_duplicates(self):
+        prov = provenance()
+        low = component(DimensionKind.INPUT_TOKENS, "1", prov)
+        high = component(DimensionKind.INPUT_TOKENS, "2", prov)
+        group = PriceGroup(Applicability.unrepresented(), (high, low))
+        args = dict(price_groups=(group,), conditions=(), eligibility=(), usage_limits=(),
+                    program_references=(), uninterpreted=())
+        forward = dataclasses.replace(group, components=(low, high))
+        self.assertEqual(content_tree(**args), content_tree(**dict(args, price_groups=(forward,))))
+        low_tree, high_tree = identity._component_tree(low), identity._component_tree(high)
+        self.assertLess(encode_tagged(low_tree), encode_tagged(high_tree))
+        self.assertEqual(self._projected_components(content_tree(**args)), (low_tree, high_tree))
+        with self.assertRaisesRegex(ValueError, "duplicate component"):
+            build_offer_state("mpwo1:" + "0" * 64, **args)
+
+    def test_content_tree_orders_other_dimensions_before_breaking_ties_by_text(self):
+        base = component(DimensionKind.INPUT_TOKENS, "1", provenance())
+        short = dataclasses.replace(base, dimension=Dimension(DimensionKind.OTHER, "a"))
+        long = dataclasses.replace(base, dimension=Dimension(DimensionKind.OTHER, "a!"))
+        short_tree, long_tree = identity._component_tree(short), identity._component_tree(long)
+        # In JSON, the exclamation mark sorts before the closing quote of "a".
+        self.assertLess(short.dimension.other, long.dimension.other)
+        self.assertGreater(encode_tagged(short_tree), encode_tagged(long_tree))
+        group = PriceGroup(Applicability.unrepresented(), (long, short))
+        tree = content_tree(price_groups=(group,), conditions=(), eligibility=(), usage_limits=(),
+                            program_references=(), uninterpreted=())
+        self.assertEqual(self._projected_components(tree), (short_tree, long_tree))
+
+    def test_single_component_still_rejects_nonfinite_amount(self):
+        bad = component(DimensionKind.INPUT_TOKENS, "Infinity", provenance())
+        group = PriceGroup(Applicability.unrepresented(), (bad,))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            identity.canonical_collections((group,), (), (), (), (), ())
+
     def test_build_stores_sorted_collections(self):
         state = zero_state(provenance(), order=("out", "in"))
         kinds = [c.dimension.kind for c in state.price_groups[0].components]
