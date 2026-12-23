@@ -20,6 +20,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Callable
 
 from model_price_watcher.detection import SnapshotFrame
 from model_price_watcher.models import AdvertisedQuoteBasis, AdvertisedTokenQuote, SourceMetadata
@@ -848,12 +849,16 @@ def interpret_frames(frames_by_provider: dict, *, now: datetime) -> Interpretati
 # Reading storage (§D.2; T14).
 
 def read_offers(connection: sqlite3.Connection, *, providers: tuple[str, ...],
-                now: datetime) -> InterpretationReport:
+                now: datetime, after_read: Callable[[], None] | None = None) -> InterpretationReport:
     """Read every named provider's successful history in one read transaction, then interpret it.
 
-    Providers are deduplicated, keeping first occurrences. A transaction this function begins
-    is ended before interpretation starts; a caller's transaction is never committed or rolled
-    back. Storage errors propagate unchanged.
+    Providers are deduplicated, keeping first occurrences. This function ends only transactions
+    it begins. The caller may supply ``after_read`` to release its own read snapshot once all
+    frames have been loaded successfully, before interpretation. Storage errors propagate unchanged.
+
+    The callback runs once after a successful read and before evaluation,
+    after any transaction started here has ended, even if interpretation later rejects
+    a timestamp earlier than the stored data. A failed read skips the callback.
     """
     if not isinstance(connection, sqlite3.Connection):
         raise TypeError("connection must be a sqlite3.Connection")
@@ -861,6 +866,8 @@ def read_offers(connection: sqlite3.Connection, *, providers: tuple[str, ...],
     for name in providers:
         _require_type("provider", name, str)
     require_now(now)
+    if after_read is not None and not callable(after_read):
+        raise TypeError("after_read must be callable or None")
     owned = False
     if not connection.in_transaction:
         connection.execute("BEGIN")
@@ -879,4 +886,6 @@ def read_offers(connection: sqlite3.Connection, *, providers: tuple[str, ...],
             except BaseException:
                 raise error
         raise
+    if after_read is not None:
+        after_read()
     return interpret_frames(frames, now=now)

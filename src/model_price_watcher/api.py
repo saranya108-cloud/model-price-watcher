@@ -135,8 +135,8 @@ def _open_existing(path: Path) -> sqlite3.Connection | None:
 
 @contextmanager
 def _reading(database):
-    """The database of a query, or None when there is none, inside one read transaction. The
-    transaction is ended, with nothing written, when the connection is closed."""
+    """Open a read-only snapshot. The report releases it once all reads finish.
+    Closing the connection also ends it on early returns and errors."""
     connection = _open_existing(database_path(database))
     try:
         if connection is not None:
@@ -154,7 +154,9 @@ def _report(connection: sqlite3.Connection, snapshots: tuple, moment: datetime):
     if moment < max(snapshot.completed_at for snapshot in snapshots):
         raise _Refusal("time_before_data", "the time of the question is earlier than the latest stored snapshot",
                        remedy="check the computer's clock")
-    return read_offers(connection, providers=(OPENROUTER,), now=moment)
+    # This private connection is read-only. Release its snapshot after the last storage
+    # read so a refresh can commit while the detached frames are being interpreted.
+    return read_offers(connection, providers=(OPENROUTER,), now=moment, after_read=connection.rollback)
 
 
 def _state(report) -> str:
@@ -164,9 +166,8 @@ def _state(report) -> str:
     return STALE if present and not fresh else SUPPORTED
 
 
-def _entry(connection: sqlite3.Connection | None, provider: str, moment: datetime) -> dict:
+def _entry(connection: sqlite3.Connection | None, provider: str, snapshots: tuple, moment: datetime) -> dict:
     """One provider of ``providers``: its state, last successful refresh, snapshots and offer counts."""
-    snapshots = () if connection is None else storage.get_successful_snapshots(connection, provider)
     entry = {"provider": provider, "state": UNAVAILABLE, "last_successful_refresh": None,
              "snapshot_count": len(snapshots), "offers": None}
     if not snapshots:
@@ -186,7 +187,10 @@ def _entry(connection: sqlite3.Connection | None, provider: str, moment: datetim
 def _entries(database, moment: datetime, wanted: tuple[str, ...]) -> list[dict]:
     """The entries of ``wanted`` providers, read in one read transaction."""
     with _reading(database) as connection:
-        return [_entry(connection, provider, moment) for provider in wanted]
+        # Capture every provider's metadata before the OpenRouter report releases the snapshot.
+        snapshots = {name: storage.get_successful_snapshots(connection, name) if connection is not None else ()
+                     for name in wanted}
+        return [_entry(connection, name, snapshots[name], moment) for name in wanted]
 
 
 def providers(database: str | os.PathLike | None = None, now: datetime | None = None) -> dict:
@@ -619,8 +623,7 @@ def watchlist_check(database: str | os.PathLike | None = None, now: datetime | N
     def body(moment: datetime) -> dict:
         path, models = _load_watchlist_models(database)
         if not models:
-            with _reading(database) as connection:
-                entries = [_entry(connection, provider_name, moment) for provider_name in KNOWN_PROVIDERS]
+            entries = _entries(database, moment, KNOWN_PROVIDERS)
             coverage = {
                 item["provider"]: {
                     "state": item["state"],

@@ -646,6 +646,37 @@ class ReadOffersTests(unittest.TestCase):
         self.assertTrue(connection.in_transaction)                               # the caller's: left open
         connection.rollback()
 
+    def test_invalid_after_read_is_rejected_before_sql(self):
+        connection = self.database()
+        statements = []
+        connection.set_trace_callback(statements.append)
+        for invalid in (False, 123):
+            with self.subTest(invalid=invalid):
+                statements.clear()
+                with self.assertRaises(TypeError):
+                    read_offers(connection, providers=(legacy.STREAM_ID,), now=T0, after_read=invalid)
+                self.assertEqual(statements, [])
+
+    def test_after_read_runs_before_time_validation_but_not_after_a_storage_error(self):
+        connection = self.database()
+        self.write_ci_v2(connection, T0 + DAY)
+        names = (legacy.STREAM_ID,)
+        states = []
+
+        def completed():
+            states.append(connection.in_transaction)
+
+        with self.assertRaisesRegex(ValueError, "not_before"):
+            read_offers(connection, providers=names, now=T0, after_read=completed)
+        self.assertEqual(states, [False])
+        connection.execute("BEGIN")
+        with mock.patch.object(interpret, "get_successful_history", side_effect=storage.StorageError("read failed")):
+            with self.assertRaises(storage.StorageError):
+                read_offers(connection, providers=names, now=T0 + DAY, after_read=completed)
+        self.assertEqual(states, [False])
+        self.assertTrue(connection.in_transaction)
+        connection.rollback()
+
     def test_one_read_transaction_for_all_providers(self):
         connection = self.database()
         self.write_ci_v2(connection, T0)

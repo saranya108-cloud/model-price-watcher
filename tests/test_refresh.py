@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from model_price_watcher import acquisition, api, refreshing, storage
+from model_price_watcher.offers import interpret
 from model_price_watcher.transport import HttpResponse, HttpsTransport, TransportError
 
 T0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
@@ -131,6 +132,52 @@ class RefreshTests(RefreshCase):
         entry = api.provider("openrouter", self.path, now=now)["data"]["provider"]
         self.assertEqual((entry["state"], entry["snapshot_count"], entry["last_successful_refresh"]),
                          ("supported", 2, "2026-11-01T14:00:03Z"))
+
+    def test_price_keeps_one_snapshot_across_metadata_and_history(self):
+        self.assertTrue(self.refresh(body(m=PAID))[0]["ok"])
+        # WAL lets a second connection commit between the two reads in this disposable database.
+        writer = storage.open_database(self.path)
+        self.addCleanup(writer.close)
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        now = T0 + 3 * HOUR
+        before = api.price("m", self.path, now=now)
+        self.assertEqual(before["data"]["offer"]["groups"][0]["prices"][0]["amount"], "2")
+        listing, writes = storage.get_successful_snapshots, []
+
+        def refresh_after_metadata(connection, provider):
+            snapshots = listing(connection, provider)
+            writes.append(self.refresh(body(m=CHEAP), hours=2)[0])
+            return snapshots
+
+        with mock.patch.object(storage, "get_successful_snapshots", side_effect=refresh_after_metadata):
+            during = api.price("m", self.path, now=now)
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0]["ok"], writes[0])
+        self.assertEqual(during, before)
+        after = api.price("m", self.path, now=now)["data"]
+        self.assertEqual(after["offer"]["groups"][0]["prices"][0]["amount"], "1")
+        self.assertEqual(after["coverage"]["openrouter"]["last_successful_refresh"], "2026-11-01T14:00:03Z")
+
+    def test_refresh_can_commit_while_price_interprets_the_previous_snapshot(self):
+        self.assertTrue(self.refresh(body(m=PAID))[0]["ok"])
+        now = T0 + 3 * HOUR
+        before = api.price("m", self.path, now=now)
+        self.assertEqual(before["data"]["offer"]["groups"][0]["prices"][0]["amount"], "2")
+        writes, evaluate = [], interpret.interpret_frames
+
+        def overlapping(frames, *, now):
+            # A second SQLite connection must finish before this reader can continue.
+            writes.append(self.refresh(body(m=CHEAP), hours=2)[0])
+            return evaluate(frames, now=now)
+
+        with mock.patch.object(interpret, "interpret_frames", side_effect=overlapping):
+            during = api.price("m", self.path, now=now)
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0]["ok"], writes[0])
+        self.assertEqual(during, before)  # includes the original coverage and timestamps
+        after = api.price("m", self.path, now=now)["data"]
+        self.assertEqual(after["offer"]["groups"][0]["prices"][0]["amount"], "1")
+        self.assertEqual(after["coverage"]["openrouter"]["last_successful_refresh"], "2026-11-01T14:00:03Z")
 
     def test_the_database_and_its_folder_are_created(self):
         path = self.directory / "a" / "b" / "mpw.sqlite3"

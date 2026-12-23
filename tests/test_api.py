@@ -21,6 +21,7 @@ from unittest import mock
 from model_price_watcher import acquisition, api, storage
 from model_price_watcher import legacy_cheaper_inference as legacy
 from model_price_watcher.models import SourceMetadata
+from model_price_watcher.offers import interpret
 from model_price_watcher.offers.identity import offer_id
 from model_price_watcher.offers.model import (
     IDENTITY_SCHEME, OfferKey, ProgramReferenceKind, TimeRestrictionKind, UnresolvedProgramFact,
@@ -242,6 +243,33 @@ class NoDatabaseTests(ApiCase):
             self.assertTrue(call.args[0].startswith("file:") and call.args[0].endswith("?mode=ro"), call.args[0])
             self.assertEqual(call.kwargs, {"uri": True, "isolation_level": None})
 
+    def test_queries_release_the_snapshot_before_interpreting(self):
+        self.openrouter((0, catalog(a=PAID)))
+        self.cheaper_inference(0)
+        reading, evaluate = interpret.get_successful_history, interpret.interpret_frames
+        connections, states = [], []
+
+        def history(connection, provider):
+            connections.append(connection)
+            states.append(connection.in_transaction)
+            return reading(connection, provider)
+
+        def interpreting(frames, *, now):
+            states.append(connections[-1].in_transaction)
+            return evaluate(frames, now=now)
+
+        os.environ["MPW_WATCHLIST"] = str(self.directory / "watchlist.json")
+        with mock.patch.object(interpret, "get_successful_history", side_effect=history), \
+                mock.patch.object(interpret, "interpret_frames", side_effect=interpreting):
+            answers = self.every_query()
+            answers["empty"] = api.watchlist_check(self.path, now=T0)
+            self.assertTrue(api.watchlist_add("a", self.path, now=T0)["ok"])
+            answers["watched"] = api.watchlist_check(self.path, now=T0)
+            answers["filtered"] = api.deals(self.path, now=T0, watchlist_only=True)
+        for answer in answers.values():
+            self.assertTrue(answer["ok"], answer)
+        self.assertEqual(states, [True, False] * len(answers))
+
     def test_nothing_can_be_written_through_the_connection_of_a_query(self):
         self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
         before, refused, reading = digest(self.path), [], api.read_offers
@@ -448,6 +476,29 @@ class ProvidersTests(ApiCase):
         self.openrouter((0, catalog(a=("0.000001", "0.000002"))))            # long before the test runs
         entry = self.entries(api.providers(self.path))["openrouter"]
         self.assertEqual((entry["state"], entry["offers"]), ("stale", {"present": 1, "current": 0}))
+
+    def test_later_provider_metadata_survives_a_refresh_during_interpretation(self):
+        self.openrouter((0, catalog(a=PAID)))
+        self.cheaper_inference(0)
+        os.environ["MPW_WATCHLIST"] = str(self.directory / "watchlist.json")
+        now, evaluate = T0 + 3 * HOUR, interpret.interpret_frames
+        # Exercise a provider after OpenRouter without adding a fictional provider.
+        with mock.patch.object(api, "KNOWN_PROVIDERS", ("openrouter", CI)):
+            for hour, query in enumerate((api.providers, api.watchlist_check), start=1):
+                with self.subTest(query=query.__name__):
+                    before = query(self.path, now=now)
+                    self.assertTrue(before["ok"], before)
+
+                    def overlapping(frames, *, now):
+                        self.cheaper_inference(hour)
+                        return evaluate(frames, now=now)
+
+                    with mock.patch.object(interpret, "interpret_frames", side_effect=overlapping):
+                        self.assertEqual(query(self.path, now=now), before)
+                    after = query(self.path, now=now)
+                    self.assertTrue(after["ok"], after)
+                    entry = self.entries(after)[CI] if query is api.providers else after["data"]["coverage"][CI]
+                    self.assertEqual(entry["last_successful_refresh"], f"2026-11-01T{12 + hour}:00:00Z")
 
     def test_everything_is_read_in_one_read_transaction(self):
         self.openrouter((0, catalog(a=("0.000001", "0.000002"))))
